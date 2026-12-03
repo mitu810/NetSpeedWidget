@@ -665,8 +665,8 @@ namespace NetSpeedWidget
             var backgroundBrush =
                 isTaskbarMode
                     ? new SolidColorBrush(Colors.Black)
-                    : new SolidColorBrush(ColorHelper.ToColor(palette.BackgroundColor));
-            var foregroundBrush = new SolidColorBrush(ColorHelper.ToColor(palette.ForegroundColor));
+                    : new SolidColorBrush(ThemeColorHelper.ToColor(palette.BackgroundColor));
+            var foregroundBrush = new SolidColorBrush(ThemeColorHelper.ToColor(palette.ForegroundColor));
 
             RootBackground.Background = backgroundBrush;
             RootGrid.Background = backgroundBrush;

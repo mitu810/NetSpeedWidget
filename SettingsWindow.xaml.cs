@@ -735,8 +735,8 @@ namespace NetSpeedWidget
         {
             var palette = SettingsService.GetThemePalette(theme);
             var isLightTheme = theme == AppThemeMode.Light;
-            var backgroundBrush = new SolidColorBrush(ColorHelper.ToColor(palette.BackgroundColor));
-            var foregroundBrush = new SolidColorBrush(ColorHelper.ToColor(palette.ForegroundColor));
+            var backgroundBrush = new SolidColorBrush(ThemeColorHelper.ToColor(palette.BackgroundColor));
+            var foregroundBrush = new SolidColorBrush(ThemeColorHelper.ToColor(palette.ForegroundColor));
             var sectionForegroundBrush =
                 new SolidColorBrush(
                     isLightTheme
@@ -869,8 +869,8 @@ namespace NetSpeedWidget
         private void ApplyTitleBarTheme(AppThemeMode theme)
         {
             var palette = WindowTitleBarService.GetTitleBarPalette(theme);
-            var backgroundColor = ColorHelper.ToColor(palette.BackgroundColor);
-            var foregroundColor = ColorHelper.ToColor(palette.ForegroundColor);
+            var backgroundColor = ThemeColorHelper.ToColor(palette.BackgroundColor);
+            var foregroundColor = ThemeColorHelper.ToColor(palette.ForegroundColor);
             var buttonHoverBackground =
                 theme == AppThemeMode.Light
                     ? Windows.UI.Color.FromArgb(255, 230, 230, 230)
