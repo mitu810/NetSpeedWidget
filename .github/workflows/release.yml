@@ -1,0 +1,72 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v2.1.5)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  publish-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Inno Setup 6
+        run: choco install innosetup -y --no-progress
+
+      - name: Run public audit
+        env:
+          PYTHONUTF8: '1'
+        run: python scripts/audit-public.py
+
+      - name: Run NetSpeedWidget.Tests
+        run: dotnet run --project NetSpeedWidget.Tests\NetSpeedWidget.Tests.csproj -c Release
+
+      - name: Build installer and portable release
+        shell: pwsh
+        env:
+          PYTHONUTF8: '1'
+        run: |
+          $tag = "${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          $outDir = Join-Path $env:RUNNER_TEMP "publish-$tag"
+          $notesPath = Join-Path $PWD "release-notes\$tag.md"
+          & "$PWD\scripts\publish.ps1" -OutputDirectory $outDir -ReleaseNotes $notesPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $releaseDir = Join-Path $outDir 'release'
+          "RELEASE_DIR=$releaseDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RELEASE_NOTES=$notesPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: NetSpeedWidget ${{ env.RELEASE_TAG }}
+          body_path: ${{ env.RELEASE_NOTES }}
+          draft: false
+          prerelease: false
+          files: |
+            ${{ env.RELEASE_DIR }}\NetSpeedWidget-${{ env.RELEASE_TAG }}-win-x64-Setup.exe
+            ${{ env.RELEASE_DIR }}\NetSpeedWidget-${{ env.RELEASE_TAG }}-win-x64-Portable.zip
+            ${{ env.RELEASE_DIR }}\SHA256SUMS.txt
