@@ -1412,7 +1412,7 @@ namespace NetSpeedWidget.Tests
             var code = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "Services", "TrayIconService.cs")).Replace("\r\n", "\n");
 
             AssertEqual("True", code.Contains("LoadCustomIcon()", StringComparison.Ordinal).ToString(), "tray icon custom loader");
-            AssertEqual("True", code.Contains("_iconHandle = LoadCustomIcon();", StringComparison.Ordinal).ToString(), "tray icon constructor uses custom loader");
+            AssertEqual("True", code.Contains("(_iconHandle, _ownsIconHandle) = LoadCustomIcon();", StringComparison.Ordinal).ToString(), "tray icon constructor uses custom loader");
             AssertEqual("True", code.Contains("LoadImage(", StringComparison.Ordinal).ToString(), "tray icon loads application icon resource");
             AssertEqual("False", code.Contains("_iconHandle = LoadIcon(IntPtr.Zero, IdiApplication);", StringComparison.Ordinal).ToString(), "tray icon constructor must not use default application icon directly");
         }
