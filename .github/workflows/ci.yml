@@ -26,6 +26,8 @@ jobs:
           python-version: '3.12'
 
       - name: Run public audit
+        env:
+          PYTHONUTF8: '1'
         run: python scripts/audit-public.py
 
       - name: Restore solution

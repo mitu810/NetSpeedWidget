@@ -2,10 +2,13 @@
 import argparse
 import re
 import subprocess
+import sys
 from pathlib import PurePosixPath
 
 
 def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     # 1. 仅审计准备提交的实际 Git blob，避免忽略规则和磁盘内容不一致。
     parser = argparse.ArgumentParser()
     parser.add_argument("--forbid-value", action="append", default=[])
