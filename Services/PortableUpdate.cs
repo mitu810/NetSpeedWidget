@@ -12,9 +12,12 @@ public static class PortableUpdate
     public static IReadOnlyList<string> Prepare(string archive, string staging)
     {
         Directory.CreateDirectory(staging);
+        var stagingPrefix = Path.GetFullPath(staging).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
         using var zip = ZipFile.OpenRead(archive);
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         long total = 0;
+        const long maxTotalBytes = 512L * 1024 * 1024;
+        var buffer = new byte[81920];
         foreach (var entry in zip.Entries)
         {
             var name = entry.FullName.Replace('\\', '/');
@@ -24,11 +27,20 @@ public static class PortableUpdate
             if (!(name is "NetSpeedWidget.exe" or "LICENSE" or "THIRD_PARTY_NOTICES.md" or "使用说明.md" ||
                 name.StartsWith("licenses/", StringComparison.Ordinal) && name.EndsWith(".txt", StringComparison.OrdinalIgnoreCase)))
                 throw new InvalidDataException("更新包包含非发行文件：" + name);
-            total += entry.Length;
-            if (names.Count > 64 || total > 512L * 1024 * 1024) throw new InvalidDataException("解压内容超出允许范围。");
-            var path = Path.Combine(staging, name.Replace('/', Path.DirectorySeparatorChar));
+            if (names.Count > 64 || total + entry.Length > maxTotalBytes) throw new InvalidDataException("解压内容超出允许范围。");
+            var path = Path.GetFullPath(Path.Combine(staging, name.Replace('/', Path.DirectorySeparatorChar)));
+            if (!path.StartsWith(stagingPrefix, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("更新包存在非法路径。");
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            entry.ExtractToFile(path, false);
+            using var entryStream = entry.Open();
+            using var outputStream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            int read;
+            while ((read = entryStream.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                total += read;
+                if (total > maxTotalBytes) throw new InvalidDataException("解压内容超出允许范围。");
+                outputStream.Write(buffer, 0, read);
+            }
         }
         if (!names.Contains("NetSpeedWidget.exe")) throw new InvalidDataException("更新包缺少主程序。");
         return names.OrderBy(n => n == "NetSpeedWidget.exe" ? 1 : 0).ToArray();

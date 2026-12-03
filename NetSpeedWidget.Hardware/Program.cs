@@ -25,9 +25,22 @@ internal static class Program
                 return 0;
             }
             if (Array.IndexOf(args, "--serve") < 0) return 2;
-            // 1. 每份安装标识只启动一份采集进程。
+            // 1. 每份安装标识只启动一份采集进程（重新授权时短暂等待旧实例退出）。
             using var mutex = new Mutex(false, "Local\\" + pipeName, out var created);
-            if (!created) return 0;
+            var hasHandle = created;
+            if (!hasHandle)
+            {
+                try
+                {
+                    hasHandle = mutex.WaitOne(TimeSpan.FromSeconds(5));
+                }
+                catch (AbandonedMutexException)
+                {
+                    hasHandle = true;
+                }
+            }
+            if (!hasHandle) return 0;
+            try
             {
                 using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.Out, PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
@@ -35,8 +48,16 @@ internal static class Program
                 // 2. 周期发送硬件快照，主程序退出后管道断开，辅助进程自然退出。
                 using var hardware = new HardwareStatusService();
                 using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
-                do { await HardwareSamplingProtocol.WriteAsync(pipe, hardware.GetStatus(), CancellationToken.None); }
+                do
+                {
+                    using var writeTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    await HardwareSamplingProtocol.WriteAsync(pipe, hardware.GetStatus(), writeTimeout.Token);
+                }
                 while (await timer.WaitForNextTickAsync());
+            }
+            finally
+            {
+                mutex.ReleaseMutex();
             }
             return 0;
         }

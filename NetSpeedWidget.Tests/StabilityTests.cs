@@ -114,18 +114,27 @@ internal static class StabilityTests
     private static async Task VerifyHttpLoginAsync(string body)
     {
         var settingsPath = Path.Combine(Path.GetTempPath(), "NetSpeedWidget-test-" + Guid.NewGuid().ToString("N") + ".json");
-        using var server = new SystemStatusHttpServerService(new SystemStatusCollectorService(() => HardwareStatusSnapshot.CreateUnavailable()), new SettingsService(settingsPath));
-        server.ApplySettings(new AppSettings { SystemStatus = new SystemStatusSettings { Enabled = true, ServerEnabled = true, PreferredPort = 49180, PasswordEnabled = true, PasswordHash = SystemStatusHttpServerService.CreatePasswordHash("中文密码🔐") } });
-        Check(server.IsRunning, "测试 HTTP 服务启动");
-        using var client = new TcpClient();
-        await client.ConnectAsync("127.0.0.1", server.ActualPort);
-        var bodyBytes = Encoding.UTF8.GetBytes(body);
-        await client.GetStream().WriteAsync(Encoding.ASCII.GetBytes($"POST /api/auth/login HTTP/1.1\r\nHost: localhost\r\nContent-Length: {bodyBytes.Length}\r\n\r\n"));
-        await client.GetStream().WriteAsync(bodyBytes);
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        using var reader = new StreamReader(client.GetStream(), Encoding.UTF8);
-        var response = await reader.ReadToEndAsync(timeout.Token);
-        Check(response.StartsWith("HTTP/1.1 200", StringComparison.Ordinal) && response.Contains("token"), "真实 TCP 中文密码登录");
+        try
+        {
+            using var server = new SystemStatusHttpServerService(new SystemStatusCollectorService(() => HardwareStatusSnapshot.CreateUnavailable()), new SettingsService(settingsPath));
+            server.ApplySettings(new AppSettings { SystemStatus = new SystemStatusSettings { Enabled = true, ServerEnabled = true, PreferredPort = 49180, PasswordEnabled = true, PasswordHash = SystemStatusHttpServerService.CreatePasswordHash("中文密码🔐") } });
+            Check(server.IsRunning, "测试 HTTP 服务启动");
+            using var client = new TcpClient();
+            await client.ConnectAsync("127.0.0.1", server.ActualPort);
+            var bodyBytes = Encoding.UTF8.GetBytes(body);
+            await client.GetStream().WriteAsync(Encoding.ASCII.GetBytes($"POST /api/auth/login HTTP/1.1\r\nHost: localhost\r\nContent-Length: {bodyBytes.Length}\r\n\r\n"));
+            await client.GetStream().WriteAsync(bodyBytes);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            using var reader = new StreamReader(client.GetStream(), Encoding.UTF8);
+            var response = await reader.ReadToEndAsync(timeout.Token);
+            Check(response.StartsWith("HTTP/1.1 200", StringComparison.Ordinal) && response.Contains("token"), "真实 TCP 中文密码登录");
+            await RejectAsync("\r\n\r\n", 400);
+            await RejectAsync("GET /api/status\r\nHost: localhost\r\n\r\n", 400);
+        }
+        finally
+        {
+            if (File.Exists(settingsPath)) File.Delete(settingsPath);
+        }
     }
 
     private static async Task RejectAsync(string request, int status)

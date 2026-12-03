@@ -230,13 +230,23 @@ namespace NetSpeedWidget.Services
                 return _computer;
             }
 
-            _computer = new Computer
+            var computer = new Computer
             {
                 IsCpuEnabled = true,
                 IsGpuEnabled = true
             };
-            _computer.Open();
+            try
+            {
+                computer.Open();
+            }
+            catch
+            {
+                try { computer.Close(); }
+                catch { }
+                throw;
+            }
 
+            _computer = computer;
             return _computer;
         }
 
@@ -251,7 +261,7 @@ namespace NetSpeedWidget.Services
             }
             catch (Exception)
             {
-                return;
+                // Individual hardware node failures must not prevent sub-hardware traversal.
             }
 
             foreach (var subHardware in hardware.SubHardware)

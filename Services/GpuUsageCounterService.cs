@@ -40,8 +40,7 @@ namespace NetSpeedWidget.Services
                         return null;
                     }
 
-                    EnsureInitialized();
-                    if (!_initialized)
+                    if (!EnsureInitialized())
                     {
                         return null;
                     }
@@ -90,18 +89,25 @@ namespace NetSpeedWidget.Services
             }
         }
 
-        private void EnsureInitialized()
+        private DateTime _lastResetUtc;
+
+        private bool EnsureInitialized()
         {
             if (_initialized)
             {
-                return;
+                return true;
+            }
+
+            if (_lastResetUtc != DateTime.MinValue && DateTime.UtcNow - _lastResetUtc < TimeSpan.FromSeconds(5))
+            {
+                return false;
             }
 
             var openStatus = PdhOpenQuery(null, IntPtr.Zero, out _queryHandle);
             if (openStatus != ErrorSuccess)
             {
                 ResetQuery();
-                return;
+                return false;
             }
 
             var addStatus =
@@ -114,73 +120,86 @@ namespace NetSpeedWidget.Services
             if (addStatus != ErrorSuccess)
             {
                 ResetQuery();
-                return;
+                return false;
             }
 
             _initialized = true;
+            // Prime the rate-based PDH counter; actual reading starts on the next poll interval.
             _ = PdhCollectQueryData(_queryHandle);
+            return false;
         }
 
         private IReadOnlyList<GpuEngineCounterSample> ReadCounterSamples()
         {
-            uint bufferSize = 0;
-            uint itemCount = 0;
-            var status =
-                PdhGetFormattedCounterArray(
-                    _counterHandle,
-                    PdhFmtDouble,
-                    ref bufferSize,
-                    ref itemCount,
-                    IntPtr.Zero);
-
-            if (status != PdhMoreData || bufferSize == 0 || itemCount == 0)
+            for (var attempt = 0; attempt < 3; attempt++)
             {
-                return Array.Empty<GpuEngineCounterSample>();
-            }
-
-            var buffer = Marshal.AllocHGlobal((int)bufferSize);
-            try
-            {
-                status =
+                uint bufferSize = 0;
+                uint itemCount = 0;
+                var status =
                     PdhGetFormattedCounterArray(
                         _counterHandle,
                         PdhFmtDouble,
                         ref bufferSize,
                         ref itemCount,
-                        buffer);
+                        IntPtr.Zero);
 
-                if (status != ErrorSuccess)
+                if (status != PdhMoreData || bufferSize == 0 || itemCount == 0 || bufferSize > int.MaxValue)
                 {
                     return Array.Empty<GpuEngineCounterSample>();
                 }
 
-                var samples = new List<GpuEngineCounterSample>((int)itemCount);
-                var itemSize = Marshal.SizeOf<PdhFmtCounterValueItem>();
-
-                for (var index = 0; index < itemCount; index++)
+                var buffer = Marshal.AllocHGlobal((int)bufferSize);
+                try
                 {
-                    var itemPointer = IntPtr.Add(buffer, index * itemSize);
-                    var item = Marshal.PtrToStructure<PdhFmtCounterValueItem>(itemPointer);
-                    if (item.Value.CStatus != PdhCStatusValidData &&
-                        item.Value.CStatus != PdhCStatusNewData)
+                    status =
+                        PdhGetFormattedCounterArray(
+                            _counterHandle,
+                            PdhFmtDouble,
+                            ref bufferSize,
+                            ref itemCount,
+                            buffer);
+
+                    if (status == PdhMoreData)
                     {
                         continue;
                     }
 
-                    var instanceName = Marshal.PtrToStringUni(item.Name) ?? string.Empty;
-                    samples.Add(new GpuEngineCounterSample(instanceName, item.Value.DoubleValue));
-                }
+                    if (status != ErrorSuccess)
+                    {
+                        return Array.Empty<GpuEngineCounterSample>();
+                    }
 
-                return samples;
+                    var samples = new List<GpuEngineCounterSample>((int)itemCount);
+                    var itemSize = Marshal.SizeOf<PdhFmtCounterValueItem>();
+
+                    for (var index = 0; index < itemCount; index++)
+                    {
+                        var itemPointer = IntPtr.Add(buffer, index * itemSize);
+                        var item = Marshal.PtrToStructure<PdhFmtCounterValueItem>(itemPointer);
+                        if (item.Value.CStatus != PdhCStatusValidData &&
+                            item.Value.CStatus != PdhCStatusNewData)
+                        {
+                            continue;
+                        }
+
+                        var instanceName = Marshal.PtrToStringUni(item.Name) ?? string.Empty;
+                        samples.Add(new GpuEngineCounterSample(instanceName, item.Value.DoubleValue));
+                    }
+
+                    return samples;
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buffer);
+                }
             }
-            finally
-            {
-                Marshal.FreeHGlobal(buffer);
-            }
+
+            return Array.Empty<GpuEngineCounterSample>();
         }
 
         private void ResetQuery()
         {
+            _lastResetUtc = DateTime.UtcNow;
             if (_queryHandle != IntPtr.Zero)
             {
                 _ = PdhCloseQuery(_queryHandle);

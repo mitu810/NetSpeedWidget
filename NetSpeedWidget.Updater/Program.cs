@@ -47,6 +47,9 @@ internal static class Program
             exited = true;
             if (job.Installed)
             {
+                using (var verifyInput = File.OpenRead(job.PackagePath))
+                    if (verifyInput.Length != job.Size || !Convert.ToHexString(SHA256.HashData(verifyInput)).Equals(job.Sha256, StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("更新包二次校验失败。");
                 var info = new ProcessStartInfo(job.PackagePath) { UseShellExecute = true };
                 info.ArgumentList.Add("/DIR=" + job.TargetDirectory);
                 info.ArgumentList.Add("/NORESTART");
@@ -68,7 +71,9 @@ internal static class Program
         }
         catch (Exception error)
         {
-            await File.WriteAllTextAsync(Path.Combine(workspace, "error.txt"), error.ToString());
+            try { await File.WriteAllTextAsync(Path.Combine(workspace, "error.txt"), error.ToString()); } catch { }
+            if (job is not null)
+                try { await File.WriteAllTextAsync(Path.Combine(workspace, "result.txt"), "更新未完成：" + error.Message); } catch { }
             if (job is not null)
                 try { await File.WriteAllTextAsync(job.ResultPath, "更新未完成：" + error.Message + "\n工作目录：" + workspace); } catch { }
             return 1;
@@ -77,7 +82,17 @@ internal static class Program
         {
             // 3. 安装成功、取消或回滚后都恢复软件；准备阶段失败时原程序仍在运行。
             if (ready && exited && job is not null)
-                Process.Start(new ProcessStartInfo(Path.Combine(job.TargetDirectory, "NetSpeedWidget.exe")) { UseShellExecute = true, WorkingDirectory = job.TargetDirectory });
+            {
+                var exePath = Path.Combine(job.TargetDirectory, "NetSpeedWidget.exe");
+                if (File.Exists(exePath))
+                {
+                    try
+                    {
+                        Process.Start(new ProcessStartInfo(exePath) { UseShellExecute = true, WorkingDirectory = job.TargetDirectory });
+                    }
+                    catch { }
+                }
+            }
         }
     }
 }

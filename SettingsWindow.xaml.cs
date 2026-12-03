@@ -315,105 +315,61 @@ namespace NetSpeedWidget
             e.Handled = true;
         }
 
-        private void SaveSystemStatusPortFromTextBox()
+        private void SaveSystemStatusPortFromTextBox() =>
+            SaveClampedIntSetting(
+                SystemStatusPortTextBox,
+                MinSystemStatusPort,
+                MaxSystemStatusPort,
+                () => _settings.SystemStatus.PreferredPort,
+                value => _settings.SystemStatus.PreferredPort = value);
+
+        private void SaveSpeedFontSizeFromTextBox() =>
+            SaveClampedIntSetting(
+                SpeedFontSizeTextBox,
+                MinSpeedFontSize,
+                MaxSpeedFontSize,
+                () => _settings.SpeedFontSize,
+                value => _settings.SpeedFontSize = value);
+
+        private void SaveTaskbarEdgePaddingFromTextBox() =>
+            SaveClampedIntSetting(
+                TaskbarEdgePaddingTextBox,
+                MinTaskbarEdgePadding,
+                MaxTaskbarEdgePadding,
+                () => _settings.TaskbarEdgePadding,
+                value => _settings.TaskbarEdgePadding = value);
+
+        private void SaveClampedIntSetting(
+            Microsoft.UI.Xaml.Controls.TextBox textBox,
+            int minValue,
+            int maxValue,
+            Func<int> getCurrentValue,
+            Action<int> setCurrentValue)
         {
             if (_isLoading)
             {
                 return;
             }
 
-            if (!int.TryParse(SystemStatusPortTextBox.Text, out var inputValue))
+            var currentValue = getCurrentValue();
+            if (!int.TryParse(textBox.Text, out var inputValue))
             {
-                SystemStatusPortTextBox.Text = _settings.SystemStatus.PreferredPort.ToString();
+                textBox.Text = currentValue.ToString();
                 return;
             }
 
-            var port =
-                Math.Clamp(
-                    inputValue,
-                    MinSystemStatusPort,
-                    MaxSystemStatusPort);
-
-            if (SystemStatusPortTextBox.Text != port.ToString())
+            var clamped = Math.Clamp(inputValue, minValue, maxValue);
+            if (textBox.Text != clamped.ToString())
             {
-                SystemStatusPortTextBox.Text = port.ToString();
+                textBox.Text = clamped.ToString();
             }
 
-            if (_settings.SystemStatus.PreferredPort == port)
+            if (currentValue == clamped)
             {
                 return;
             }
 
-            _settings.SystemStatus.PreferredPort = port;
-
-            SaveAndNotify();
-        }
-
-        private void SaveSpeedFontSizeFromTextBox()
-        {
-            if (_isLoading)
-            {
-                return;
-            }
-
-            if (!int.TryParse(SpeedFontSizeTextBox.Text, out var inputValue))
-            {
-                SpeedFontSizeTextBox.Text = _settings.SpeedFontSize.ToString();
-                return;
-            }
-
-            var fontSize =
-                Math.Clamp(
-                    inputValue,
-                    MinSpeedFontSize,
-                    MaxSpeedFontSize);
-
-            if (SpeedFontSizeTextBox.Text != fontSize.ToString())
-            {
-                SpeedFontSizeTextBox.Text = fontSize.ToString();
-            }
-
-            if (_settings.SpeedFontSize == fontSize)
-            {
-                return;
-            }
-
-            _settings.SpeedFontSize = fontSize;
-
-            SaveAndNotify();
-        }
-
-        private void SaveTaskbarEdgePaddingFromTextBox()
-        {
-            if (_isLoading)
-            {
-                return;
-            }
-
-            if (!int.TryParse(TaskbarEdgePaddingTextBox.Text, out var inputValue))
-            {
-                TaskbarEdgePaddingTextBox.Text = _settings.TaskbarEdgePadding.ToString();
-                return;
-            }
-
-            var padding =
-                Math.Clamp(
-                    inputValue,
-                    MinTaskbarEdgePadding,
-                    MaxTaskbarEdgePadding);
-
-            if (TaskbarEdgePaddingTextBox.Text != padding.ToString())
-            {
-                TaskbarEdgePaddingTextBox.Text = padding.ToString();
-            }
-
-            if (_settings.TaskbarEdgePadding == padding)
-            {
-                return;
-            }
-
-            _settings.TaskbarEdgePadding = padding;
-
+            setCurrentValue(clamped);
             SaveAndNotify();
         }
 
@@ -594,14 +550,23 @@ namespace NetSpeedWidget
             catch (Exception ex)
             {
                 AppLogService.Write("Hardware authorization event failed.", ex);
-                HardwareStateText.Text = "硬件授权失败：" + ex.Message;
+                if (!_isClosed)
+                {
+                    HardwareStateText.Text = "硬件授权失败：" + ex.Message;
+                }
                 return;
             }
             finally
             {
-                HardwareAuthorizeButton.IsEnabled = true;
+                if (!_isClosed)
+                {
+                    HardwareAuthorizeButton.IsEnabled = true;
+                }
             }
-            HardwareStateText.Text = _hardwareSamplingService.State;
+            if (!_isClosed)
+            {
+                HardwareStateText.Text = _hardwareSamplingService.State;
+            }
         }
 
         private void StartupToggle_Toggled(object sender, RoutedEventArgs e)
@@ -770,8 +735,8 @@ namespace NetSpeedWidget
         {
             var palette = SettingsService.GetThemePalette(theme);
             var isLightTheme = theme == AppThemeMode.Light;
-            var backgroundBrush = new SolidColorBrush(ToColor(palette.BackgroundColor));
-            var foregroundBrush = new SolidColorBrush(ToColor(palette.ForegroundColor));
+            var backgroundBrush = new SolidColorBrush(ColorHelper.ToColor(palette.BackgroundColor));
+            var foregroundBrush = new SolidColorBrush(ColorHelper.ToColor(palette.ForegroundColor));
             var sectionForegroundBrush =
                 new SolidColorBrush(
                     isLightTheme
@@ -904,8 +869,8 @@ namespace NetSpeedWidget
         private void ApplyTitleBarTheme(AppThemeMode theme)
         {
             var palette = WindowTitleBarService.GetTitleBarPalette(theme);
-            var backgroundColor = ToColor(palette.BackgroundColor);
-            var foregroundColor = ToColor(palette.ForegroundColor);
+            var backgroundColor = ColorHelper.ToColor(palette.BackgroundColor);
+            var foregroundColor = ColorHelper.ToColor(palette.ForegroundColor);
             var buttonHoverBackground =
                 theme == AppThemeMode.Light
                     ? Windows.UI.Color.FromArgb(255, 230, 230, 230)
@@ -996,17 +961,6 @@ namespace NetSpeedWidget
                 2 => SystemStatusWebTheme.Dark,
                 _ => SystemStatusWebTheme.FollowApp
             };
-        }
-
-        private static Windows.UI.Color ToColor(string hexColor)
-        {
-            var color = hexColor.TrimStart('#');
-
-            return Windows.UI.Color.FromArgb(
-                255,
-                Convert.ToByte(color.Substring(0, 2), 16),
-                Convert.ToByte(color.Substring(2, 2), 16),
-                Convert.ToByte(color.Substring(4, 2), 16));
         }
     }
 }

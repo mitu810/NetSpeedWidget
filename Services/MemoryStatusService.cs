@@ -18,8 +18,8 @@ namespace NetSpeedWidget.Services
 
             var totalBytes = (long)memoryStatus.TotalPhysical;
             var availableBytes = (long)memoryStatus.AvailablePhysical;
-            var usedBytes = totalBytes - availableBytes;
-            var usagePercent = CalculateUsagePercent(totalBytes, availableBytes);
+            var usedBytes = Math.Max(0, totalBytes - availableBytes);
+            var usagePercent = Math.Round(CalculateUsagePercent(totalBytes, availableBytes), 1, MidpointRounding.AwayFromZero);
 
             return SystemMetricValue.Available(
                 FormatUsageText(usagePercent, usedBytes, totalBytes),

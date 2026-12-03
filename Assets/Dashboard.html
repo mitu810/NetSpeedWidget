@@ -378,6 +378,19 @@
             showLogin(false);
         }
 
+        function startRefreshTimer() {
+            stopRefreshTimer();
+            const interval = Math.max(1, Number(dashboardSettings.refreshIntervalSeconds) || 1) * 1000;
+            refreshTimer = window.setInterval(refreshStatus, interval);
+        }
+
+        function stopRefreshTimer() {
+            if (refreshTimer) {
+                window.clearInterval(refreshTimer);
+                refreshTimer = 0;
+            }
+        }
+
         function handleUnauthorized(response) {
             if (response.status !== 401) {
                 return false;
@@ -385,6 +398,7 @@
 
             authToken = "";
             localStorage.removeItem("systemStatusToken");
+            stopRefreshTimer();
             showLogin(true);
             document.getElementById("error").textContent = "需要登录";
             return true;
@@ -540,6 +554,7 @@
             const cards = document.getElementById("cards");
             const targetIndex = [...cards.children].indexOf(targetCard);
             const sourceIndex = [...cards.children].indexOf(sourceCard);
+            const previousNextSibling = sourceCard.nextSibling;
 
             if (sourceIndex < targetIndex) {
                 targetCard.after(sourceCard);
@@ -547,7 +562,17 @@
                 targetCard.before(sourceCard);
             }
 
-            await saveLayout();
+            try {
+                await saveLayout();
+                document.getElementById("error").textContent = "";
+            } catch {
+                if (previousNextSibling) {
+                    cards.insertBefore(sourceCard, previousNextSibling);
+                } else {
+                    cards.appendChild(sourceCard);
+                }
+                document.getElementById("error").textContent = "布局保存失败";
+            }
         }
 
         function handleDragEnd(event) {
@@ -556,9 +581,15 @@
         }
 
         async function saveLayout() {
-            const layout = [...document.querySelectorAll(".card")]
-                .map((card, index) => ({
-                    cardKey: card.dataset.cardKey,
+            const visibleCards = [...document.querySelectorAll(".card")]
+                .map(card => card.dataset.cardKey);
+            const visibleSet = new Set(visibleCards);
+            const hiddenCards = (dashboardSettings.layout || [])
+                .map(item => item.cardKey)
+                .filter(key => key && !visibleSet.has(key));
+            const layout = [...visibleCards, ...hiddenCards]
+                .map((cardKey, index) => ({
+                    cardKey,
                     order: index
                 }));
 
@@ -614,6 +645,7 @@
                     document.getElementById("error").textContent = "";
                     await loadSettings();
                     await refreshStatus();
+                    startRefreshTimer();
                 } catch {
                     document.getElementById("error").textContent = "密码错误";
                 }
@@ -638,9 +670,12 @@
                 applyTheme();
             }
 
+            if (passwordEnabled && !authToken) {
+                return;
+            }
+
             await refreshStatus();
-            const interval = Math.max(1, Number(dashboardSettings.refreshIntervalSeconds) || 1) * 1000;
-            refreshTimer = window.setInterval(refreshStatus, interval);
+            startRefreshTimer();
         }
 
         start();

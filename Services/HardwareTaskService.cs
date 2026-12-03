@@ -11,33 +11,60 @@ public static class HardwareTaskService
     public static void Unregister(string pipeName)
     {
         object? scheduler = null;
+        object? folder = null;
+        object? task = null;
         try
         {
             scheduler = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service")!);
             dynamic service = scheduler!;
             service.Connect();
-            dynamic folder = service.GetFolder("\\");
-            dynamic task = folder.GetTask(pipeName);
-            task.Stop(0);
-            folder.DeleteTask(pipeName, 0);
+            folder = service.GetFolder("\\");
+            task = ((dynamic)folder).GetTask(pipeName);
+            ((dynamic)task).Stop(0);
+            ((dynamic)folder).DeleteTask(pipeName, 0);
         }
         catch (Exception ex) when ((ex is COMException or FileNotFoundException) &&
             ex.HResult == unchecked((int)0x80070002)) { }
-        finally { if (scheduler is not null) Marshal.FinalReleaseComObject(scheduler); }
+        finally
+        {
+            ReleaseComObject(task);
+            ReleaseComObject(folder);
+            ReleaseComObject(scheduler);
+        }
+
+        try
+        {
+            var installDirectory = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                "NetSpeedWidget",
+                "Hardware",
+                pipeName);
+            if (Directory.Exists(installDirectory))
+            {
+                Directory.Delete(installDirectory, recursive: true);
+            }
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+        {
+            AppLogService.Write("Skipped deleting hardware helper directory during unregister.", ex);
+        }
     }
 
     /// <summary>按安装标识查询或启动当前用户的硬件采集任务。</summary>
     public static bool TryRun(string pipeName)
     {
         object? scheduler = null;
+        object? folder = null;
+        object? task = null;
         try
         {
             scheduler = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service")!);
             dynamic service = scheduler!;
             service.Connect();
-            dynamic task = service.GetFolder("\\").GetTask(pipeName);
-            if (!task.Enabled) return false;
-            task.Run(null);
+            folder = service.GetFolder("\\");
+            task = ((dynamic)folder).GetTask(pipeName);
+            if (!((dynamic)task).Enabled) return false;
+            ((dynamic)task).Run(null);
             return true;
         }
         // 任务不存在是首次授权的正常状态，COM 互操作会将该 HRESULT 转为 FileNotFoundException。
@@ -47,14 +74,19 @@ public static class HardwareTaskService
                 AppLogService.Write("Failed to start existing hardware task.", ex);
             return false;
         }
-        finally { if (scheduler is not null) Marshal.FinalReleaseComObject(scheduler); }
+        finally
+        {
+            ReleaseComObject(task);
+            ReleaseComObject(folder);
+            ReleaseComObject(scheduler);
+        }
     }
 
     /// <summary>从已提升权限的采集程序注册登录任务，持久程序保存在管理员保护目录。</summary>
     public static void Install(string pipeName, string userSid)
     {
         // 1. 只允许同一用户提升权限，避免把任务注册到另一个账户。
-        var identity = WindowsIdentity.GetCurrent();
+        using var identity = WindowsIdentity.GetCurrent();
         if (identity.User?.Value != userSid || !new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
             throw new UnauthorizedAccessException("硬件采集授权需由当前登录用户提升权限。");
         if (!pipeName.StartsWith("NetSpeedWidget.Hardware.", StringComparison.Ordinal) || pipeName.Length != 48)
@@ -63,46 +95,89 @@ public static class HardwareTaskService
         var target = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "NetSpeedWidget", "Hardware", pipeName, new DirectoryInfo(source).Name);
         Directory.CreateDirectory(target);
         // 2. 将自包含辅助程序及依赖复制到受保护目录，计划任务不执行用户可改写的文件。
+        var sourceExe = Path.Combine(source, "NetSpeedWidget.Hardware.exe");
+        var sourceStamp = File.Exists(sourceExe)
+            ? $"{File.GetLastWriteTimeUtc(sourceExe).Ticks}:{new FileInfo(sourceExe).Length}"
+            : string.Empty;
         var ready = Path.Combine(target, "ready.marker");
-        if (!File.Exists(ready))
+        var installedStamp = File.Exists(ready) ? File.ReadAllText(ready) : null;
+        if (!string.Equals(installedStamp, sourceStamp, StringComparison.Ordinal) || string.IsNullOrEmpty(sourceStamp))
         {
-        foreach (var file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
-        {
-            var relative = Path.GetRelativePath(source, file);
-            var destination = Path.Combine(target, relative);
-            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-            File.Copy(file, destination, true);
-        }
-        File.WriteAllText(ready, "NetSpeedWidget hardware package installed.");
+            foreach (var file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
+            {
+                var relative = Path.GetRelativePath(source, file);
+                var destination = Path.Combine(target, relative);
+                Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                File.Copy(file, destination, true);
+            }
+            File.WriteAllText(ready, sourceStamp);
         }
         object? scheduler = null;
+        object? folder = null;
+        object? definition = null;
+        object? registrationInfo = null;
+        object? principal = null;
+        object? settings = null;
+        object? triggers = null;
+        object? trigger = null;
+        object? actions = null;
+        object? action = null;
+        object? task = null;
         try
         {
             // 3. 使用交互登录和最高可用权限，不保存密码、不使用 SYSTEM。
             scheduler = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service")!);
             dynamic service = scheduler!;
             service.Connect();
-            dynamic definition = service.NewTask(0);
-            definition.RegistrationInfo.Description = "NetSpeedWidget：仅通过当前用户本机管道提供硬件指标。";
-            definition.Principal.UserId = userSid;
-            definition.Principal.LogonType = 3;
-            definition.Principal.RunLevel = 1;
-            definition.Settings.DisallowStartIfOnBatteries = false;
-            definition.Settings.StopIfGoingOnBatteries = false;
-            definition.Settings.ExecutionTimeLimit = "PT0S";
-            definition.Settings.MultipleInstances = 2;
-            dynamic trigger = definition.Triggers.Create(9);
-            trigger.UserId = userSid;
-            trigger.Delay = "PT10S";
-            dynamic action = definition.Actions.Create(0);
-            action.Path = Path.Combine(target, "NetSpeedWidget.Hardware.exe");
-            action.WorkingDirectory = target;
-            action.Arguments = "--serve --pipe " + pipeName;
-            dynamic task = service.GetFolder("\\").RegisterTaskDefinition(pipeName, definition, 6, userSid, null, 3, null);
+            definition = service.NewTask(0);
+            dynamic def = definition;
+            registrationInfo = def.RegistrationInfo;
+            ((dynamic)registrationInfo).Description = "NetSpeedWidget：仅通过当前用户本机管道提供硬件指标。";
+            principal = def.Principal;
+            ((dynamic)principal).UserId = userSid;
+            ((dynamic)principal).LogonType = 3;
+            ((dynamic)principal).RunLevel = 1;
+            settings = def.Settings;
+            ((dynamic)settings).DisallowStartIfOnBatteries = false;
+            ((dynamic)settings).StopIfGoingOnBatteries = false;
+            ((dynamic)settings).ExecutionTimeLimit = "PT0S";
+            ((dynamic)settings).MultipleInstances = 2;
+            triggers = def.Triggers;
+            trigger = ((dynamic)triggers).Create(9);
+            ((dynamic)trigger).UserId = userSid;
+            ((dynamic)trigger).Delay = "PT10S";
+            actions = def.Actions;
+            action = ((dynamic)actions).Create(0);
+            ((dynamic)action).Path = Path.Combine(target, "NetSpeedWidget.Hardware.exe");
+            ((dynamic)action).WorkingDirectory = target;
+            ((dynamic)action).Arguments = "--serve --pipe " + pipeName;
+            folder = service.GetFolder("\\");
+            task = ((dynamic)folder).RegisterTaskDefinition(pipeName, definition, 6, userSid, null, 3, null);
             // 4. 重新授权可能替换旧版采集程序；先停掉旧实例，再启动新路径。
-            task.Stop(0);
-            task.Run(null);
+            ((dynamic)task).Stop(0);
+            ((dynamic)task).Run(null);
         }
-        finally { if (scheduler is not null) Marshal.FinalReleaseComObject(scheduler); }
+        finally
+        {
+            ReleaseComObject(task);
+            ReleaseComObject(action);
+            ReleaseComObject(actions);
+            ReleaseComObject(trigger);
+            ReleaseComObject(triggers);
+            ReleaseComObject(settings);
+            ReleaseComObject(principal);
+            ReleaseComObject(registrationInfo);
+            ReleaseComObject(definition);
+            ReleaseComObject(folder);
+            ReleaseComObject(scheduler);
+        }
+    }
+
+    private static void ReleaseComObject(object? comObject)
+    {
+        if (comObject is not null && Marshal.IsComObject(comObject))
+        {
+            Marshal.FinalReleaseComObject(comObject);
+        }
     }
 }

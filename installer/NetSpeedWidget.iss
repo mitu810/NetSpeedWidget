@@ -29,6 +29,7 @@ Name: "chinesesimp"; MessagesFile: "compiler:Default.isl"
 Source: "{#SourceDirectory}\NetSpeedWidget.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDirectory}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDirectory}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDirectory}\使用说明.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDirectory}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "installed.marker"; DestDir: "{app}"; Flags: ignoreversion
 [Icons]

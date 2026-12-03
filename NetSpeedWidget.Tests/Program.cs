@@ -1320,8 +1320,9 @@ namespace NetSpeedWidget.Tests
                 "application/json; charset=utf-8",
                 "{}");
 
-            AssertEqual("True", response.Contains("Access-Control-Allow-Methods: GET, POST, OPTIONS", StringComparison.Ordinal).ToString(), "http response allows post cors method");
-            AssertEqual("True", response.Contains("Access-Control-Allow-Headers: Content-Type, Authorization", StringComparison.Ordinal).ToString(), "http response allows authorization cors header");
+            AssertEqual("False", response.Contains("Access-Control-Allow-Origin: *", StringComparison.Ordinal).ToString(), "http response omits wildcard cors");
+            AssertEqual("True", response.Contains("X-Content-Type-Options: nosniff", StringComparison.Ordinal).ToString(), "http response sets nosniff header");
+            AssertEqual("True", response.Contains("Cache-Control: no-store", StringComparison.Ordinal).ToString(), "http response sets no-store header");
         }
 
         private static void TestSettingsServiceDefaultPathUsesExecutableDirectory()
@@ -2088,7 +2089,7 @@ namespace NetSpeedWidget.Tests
 
             AssertEqual("True", code.Contains("List<NativeTextOverlayWindow> _taskbarOverlayWindows", StringComparison.Ordinal).ToString(), "MainWindow keeps multiple taskbar overlay windows");
             AssertEqual("True", code.Contains("NativeTextOverlayWindow.GetTaskbarWindows()", StringComparison.Ordinal).ToString(), "MainWindow gets current taskbar windows");
-            AssertEqual("True", code.Contains("EnsureTaskbarOverlayWindowCount", StringComparison.Ordinal).ToString(), "MainWindow syncs overlay count");
+            AssertEqual("True", code.Contains("EnsureTaskbarOverlayWindowsSynchronized", StringComparison.Ordinal).ToString(), "MainWindow syncs overlay count");
             AssertEqual("True", code.Contains("foreach (var taskbarWindow in taskbarWindows)", StringComparison.Ordinal).ToString(), "MainWindow creates placement for each taskbar");
             AssertEqual("True", code.Contains("IntPtr TaskbarWindow", StringComparison.Ordinal).ToString(), "MainWindow keeps taskbar handle in placement");
         }

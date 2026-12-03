@@ -6,7 +6,9 @@ internal sealed class UpdateProgressWindow : IDisposable
     private readonly Form _form;
     private readonly Label _label;
     private readonly ProgressBar _bar;
+    private readonly Thread _uiThread;
     private long _lastReport;
+    private volatile bool _disposed;
 
     /// <summary>主程序退出后显示独立的便携版安装进度，不依赖 WinUI 窗口。</summary>
     public UpdateProgressWindow()
@@ -15,7 +17,7 @@ internal sealed class UpdateProgressWindow : IDisposable
         Label? label = null;
         ProgressBar? bar = null;
         using var ready = new ManualResetEventSlim();
-        var thread = new Thread(() =>
+        _uiThread = new Thread(() =>
         {
             Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
             Application.EnableVisualStyles();
@@ -30,8 +32,8 @@ internal sealed class UpdateProgressWindow : IDisposable
             ready.Set();
             Application.Run(form);
         }) { IsBackground = true };
-        thread.SetApartmentState(ApartmentState.STA);
-        thread.Start();
+        _uiThread.SetApartmentState(ApartmentState.STA);
+        _uiThread.Start();
         ready.Wait();
         _form = form!;
         _label = label!;
@@ -40,11 +42,31 @@ internal sealed class UpdateProgressWindow : IDisposable
 
     public void Report(double value)
     {
+        if (_disposed || _form.IsDisposed || !_form.IsHandleCreated) return;
         var now = Environment.TickCount64;
         if (value < 100 && now - _lastReport < 100) return;
         _lastReport = now;
-        _form.BeginInvoke(() => { _bar.Value = Math.Clamp((int)value, 0, 100); _label.Text = $"正在安装更新：{value:F0}%"; });
+        try
+        {
+            _form.BeginInvoke(() =>
+            {
+                if (_disposed || _form.IsDisposed) return;
+                _bar.Value = Math.Clamp((int)value, 0, 100);
+                _label.Text = $"正在安装更新：{value:F0}%";
+            });
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException) { }
     }
 
-    public void Dispose() => _form.BeginInvoke(() => _form.Close());
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        if (!_form.IsDisposed && _form.IsHandleCreated)
+        {
+            try { _form.BeginInvoke(() => { if (!_form.IsDisposed) _form.Close(); }); }
+            catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException) { }
+        }
+        _uiThread.Join(TimeSpan.FromSeconds(2));
+    }
 }

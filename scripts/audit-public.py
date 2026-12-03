@@ -32,7 +32,10 @@ def main():
         blob = subprocess.check_output(["git", "show", ":" + name])
         if b"\0" in blob or path.suffix.lower() in {".ico", ".png"}:
             continue
-        text = blob.decode("utf-8-sig")
+        try:
+            text = blob.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            continue
         for label, expression in rules.items():
             if expression.search(text):
                 findings.append((name, label))

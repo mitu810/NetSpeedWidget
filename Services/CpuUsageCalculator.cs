@@ -13,6 +13,10 @@ namespace NetSpeedWidget.Services
         public double GetUsagePercent()
         {
             var currentTimes = GetCurrentCpuTimes();
+            if (currentTimes is null)
+            {
+                return 0;
+            }
 
             if (_previousTimes is null)
             {
@@ -26,8 +30,8 @@ namespace NetSpeedWidget.Services
             return CalculateUsagePercent(
                 previousTimes.IdleTicks,
                 previousTimes.TotalTicks,
-                currentTimes.IdleTicks,
-                currentTimes.TotalTicks);
+                currentTimes.Value.IdleTicks,
+                currentTimes.Value.TotalTicks);
         }
 
         public static double CalculateUsagePercent(
@@ -53,14 +57,14 @@ namespace NetSpeedWidget.Services
             return Math.Clamp(usedPercent, 0, 100);
         }
 
-        private static CpuTimes GetCurrentCpuTimes()
+        private static CpuTimes? GetCurrentCpuTimes()
         {
             if (!GetSystemTimes(
                     out var idleTime,
                     out var kernelTime,
                     out var userTime))
             {
-                return new CpuTimes(0, 0);
+                return null;
             }
 
             var idleTicks = ToUInt64(idleTime);

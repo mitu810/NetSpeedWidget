@@ -53,8 +53,8 @@ namespace NetSpeedWidget.Services
         private int _requestedPort;
         private bool _lastPasswordEnabled;
         private string _lastPasswordHash = string.Empty;
-        private string _authToken = string.Empty;
-        private DateTimeOffset _authTokenExpiresAt = DateTimeOffset.MinValue;
+        private readonly Dictionary<string, DateTimeOffset> _authTokens = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, (int FailedCount, DateTimeOffset LockedUntil)> _loginFailures = new(StringComparer.Ordinal);
 
         public SystemStatusHttpServerService()
             : this(new SystemStatusCollectorService(), new SettingsService())
@@ -201,11 +201,13 @@ namespace NetSpeedWidget.Services
         {
             TcpListener? listener;
             CancellationTokenSource? cancellation;
+            Task? acceptTask;
 
             lock (_syncRoot)
             {
                 listener = _listener;
                 cancellation = _acceptCancellation;
+                acceptTask = _acceptTask;
                 _listener = null;
                 _acceptCancellation = null;
                 _acceptTask = null;
@@ -230,6 +232,14 @@ namespace NetSpeedWidget.Services
             {
             }
             catch (ObjectDisposedException)
+            {
+            }
+
+            try
+            {
+                acceptTask?.Wait(TimeSpan.FromMilliseconds(500));
+            }
+            catch (AggregateException)
             {
             }
 
@@ -263,6 +273,7 @@ namespace NetSpeedWidget.Services
         public void Dispose()
         {
             Stop();
+            _clientSlots.Dispose();
             _collectorService.Dispose();
         }
 
@@ -723,9 +734,8 @@ namespace NetSpeedWidget.Services
                 .Append(' ')
                 .Append(reasonPhrase)
                 .Append("\r\n");
-            builder.Append("Access-Control-Allow-Origin: *\r\n");
-            builder.Append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
-            builder.Append("Access-Control-Allow-Headers: Content-Type, Authorization\r\n");
+            builder.Append("X-Content-Type-Options: nosniff\r\n");
+            builder.Append("Cache-Control: no-store\r\n");
             builder.Append("Connection: close\r\n");
             builder.Append("Content-Length: ")
                 .Append(contentLength)
@@ -790,7 +800,11 @@ namespace NetSpeedWidget.Services
         {
             lock (_syncRoot)
             {
-                _appSettings.SystemStatus = settings ?? new SystemStatusSettings();
+                var cloned = SettingsService.Clone(new AppSettings
+                {
+                    SystemStatus = settings ?? new SystemStatusSettings()
+                });
+                _appSettings.SystemStatus = cloned.SystemStatus;
                 _settings = _appSettings.SystemStatus;
                 RefreshAuthTokenState();
             }
@@ -814,8 +828,8 @@ namespace NetSpeedWidget.Services
 
             _lastPasswordEnabled = _settings.PasswordEnabled;
             _lastPasswordHash = _settings.PasswordHash ?? string.Empty;
-            _authToken = string.Empty;
-            _authTokenExpiresAt = DateTimeOffset.MinValue;
+            _authTokens.Clear();
+            _loginFailures.Clear();
         }
 
         private async Task AcceptLoopAsync(TcpListener listener, CancellationToken cancellationToken)
@@ -865,8 +879,9 @@ namespace NetSpeedWidget.Services
                 var stream = client.GetStream();
                 try
                 {
+                    var remoteAddress = (client.Client.RemoteEndPoint as IPEndPoint)?.Address.ToString() ?? "unknown";
                     var request = await HttpRequestReader.ReadAsync(stream, deadline.Token);
-                    var response = await CreateResponseAsync(request.RequestLine, request.Headers, request.Body);
+                    var response = await CreateResponseAsync(request.RequestLine, request.Headers, request.Body, remoteAddress);
                     await stream.WriteAsync(Encoding.UTF8.GetBytes(response), deadline.Token);
                     await stream.FlushAsync(deadline.Token);
                 }
@@ -889,7 +904,8 @@ namespace NetSpeedWidget.Services
         private async Task<string> CreateResponseAsync(
             string requestLine,
             IReadOnlyDictionary<string, string> headers,
-            string requestBody)
+            string requestBody,
+            string remoteAddress = "unknown")
         {
             var method = GetRequestMethod(requestLine);
             if (string.Equals(method, "OPTIONS", StringComparison.OrdinalIgnoreCase))
@@ -917,7 +933,14 @@ namespace NetSpeedWidget.Services
             if (string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase) &&
                 string.Equals(path, "/api/auth/login", StringComparison.OrdinalIgnoreCase))
             {
-                return Login(requestBody);
+                return Login(requestBody, remoteAddress);
+            }
+
+            if (string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(path, "/api/auth/logout", StringComparison.OrdinalIgnoreCase))
+            {
+                RevokeToken(headers);
+                return CreateHttpResponse(200, "OK", JsonContentType, "{\"loggedOut\":true}");
             }
 
             if (RequiresAuthentication(runtimeSettings.Settings, method, path) &&
@@ -988,7 +1011,7 @@ namespace NetSpeedWidget.Services
                 "{\"error\":\"notFound\"}");
         }
 
-        private string Login(string requestBody)
+        private string Login(string requestBody, string remoteAddress = "unknown")
         {
             var runtimeSettings = GetRuntimeSettings().Settings;
 
@@ -1001,9 +1024,33 @@ namespace NetSpeedWidget.Services
                     CreateLoginResponseJson(string.Empty, null, false));
             }
 
+            var now = DateTimeOffset.UtcNow;
+            lock (_syncRoot)
+            {
+                if (_loginFailures.TryGetValue(remoteAddress, out var failureState) &&
+                    failureState.LockedUntil > now)
+                {
+                    return CreateHttpResponse(
+                        429,
+                        "Too Many Requests",
+                        JsonContentType,
+                        "{\"error\":\"tooManyAttempts\"}");
+                }
+            }
+
             if (!TryParseLoginJson(requestBody, out var password) ||
                 !VerifyPassword(password, runtimeSettings.PasswordHash))
             {
+                lock (_syncRoot)
+                {
+                    var currentFailures = _loginFailures.TryGetValue(remoteAddress, out var state) && state.LockedUntil <= now
+                        ? state.FailedCount + 1
+                        : 1;
+                    var lockedUntil = currentFailures >= 5
+                        ? now.AddSeconds(30)
+                        : DateTimeOffset.MinValue;
+                    _loginFailures[remoteAddress] = (currentFailures >= 5 ? 0 : currentFailures, lockedUntil);
+                }
                 return CreateUnauthorizedResponse();
             }
 
@@ -1012,8 +1059,24 @@ namespace NetSpeedWidget.Services
 
             lock (_syncRoot)
             {
-                _authToken = token;
-                _authTokenExpiresAt = expiresAt;
+                _loginFailures.Remove(remoteAddress);
+                PruneExpiredTokensLocked(DateTimeOffset.Now);
+                while (_authTokens.Count >= 16)
+                {
+                    string? oldestKey = null;
+                    var oldestExpiry = DateTimeOffset.MaxValue;
+                    foreach (var pair in _authTokens)
+                    {
+                        if (pair.Value < oldestExpiry)
+                        {
+                            oldestExpiry = pair.Value;
+                            oldestKey = pair.Key;
+                        }
+                    }
+                    if (oldestKey is null) break;
+                    _authTokens.Remove(oldestKey);
+                }
+                _authTokens[token] = expiresAt;
             }
 
             return CreateHttpResponse(
@@ -1021,6 +1084,20 @@ namespace NetSpeedWidget.Services
                 "OK",
                 JsonContentType,
                 CreateLoginResponseJson(token, expiresAt, true));
+        }
+
+        private void RevokeToken(IReadOnlyDictionary<string, string> headers)
+        {
+            var token = GetBearerToken(headers);
+            if (string.IsNullOrWhiteSpace(token))
+            {
+                return;
+            }
+
+            lock (_syncRoot)
+            {
+                _authTokens.Remove(token);
+            }
         }
 
         private bool IsAuthorized(IReadOnlyDictionary<string, string> headers)
@@ -1034,9 +1111,37 @@ namespace NetSpeedWidget.Services
 
             lock (_syncRoot)
             {
-                return !string.IsNullOrWhiteSpace(_authToken) &&
-                    DateTimeOffset.Now < _authTokenExpiresAt &&
-                    FixedTimeEquals(token, _authToken);
+                var now = DateTimeOffset.Now;
+                PruneExpiredTokensLocked(now);
+                foreach (var pair in _authTokens)
+                {
+                    if (now < pair.Value && FixedTimeEquals(token, pair.Key))
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+
+        private void PruneExpiredTokensLocked(DateTimeOffset now)
+        {
+            List<string>? expired = null;
+            foreach (var pair in _authTokens)
+            {
+                if (now >= pair.Value)
+                {
+                    expired ??= new List<string>();
+                    expired.Add(pair.Key);
+                }
+            }
+
+            if (expired is not null)
+            {
+                foreach (var key in expired)
+                {
+                    _authTokens.Remove(key);
+                }
             }
         }
 
@@ -1052,39 +1157,37 @@ namespace NetSpeedWidget.Services
             }
 
             AppThemeMode appTheme;
-            AppSettings before;
+            SystemStatusSettings savedSettings;
             lock (_syncRoot)
             {
-                before = SettingsService.Clone(_appSettings);
+                var before = SettingsService.Clone(_appSettings);
                 _appSettings.SystemStatus.WebTheme = webTheme;
-                _settings = _appSettings.SystemStatus;
-                appTheme = _appTheme;
-            }
-
-            try
-            {
-                lock (_syncRoot)
+                try
                 {
                     _appSettings = _settingsService.MergeAndSave(_appSettings, before);
                     _settings = _appSettings.SystemStatus;
+                    savedSettings = SettingsService.Clone(_appSettings).SystemStatus;
+                    appTheme = _appTheme;
                 }
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                SetLastError(ex.Message);
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    _appSettings = before;
+                    _settings = _appSettings.SystemStatus;
+                    SetLastError(ex.Message);
 
-                return CreateHttpResponse(
-                    500,
-                    "Internal Server Error",
-                    JsonContentType,
-                    "{\"error\":\"saveFailed\"}");
+                    return CreateHttpResponse(
+                        500,
+                        "Internal Server Error",
+                        JsonContentType,
+                        "{\"error\":\"saveFailed\"}");
+                }
             }
 
             return CreateHttpResponse(
                 200,
                 "OK",
                 JsonContentType,
-                CreateSettingsJson(_settings, appTheme));
+                CreateSettingsJson(savedSettings, appTheme));
         }
 
         private string SaveLayout(string requestBody)
@@ -1098,31 +1201,27 @@ namespace NetSpeedWidget.Services
                     "{\"error\":\"invalidLayout\"}");
             }
 
-            AppSettings before;
             lock (_syncRoot)
             {
-                before = SettingsService.Clone(_appSettings);
+                var before = SettingsService.Clone(_appSettings);
                 _appSettings.SystemStatus.Layout = new List<SystemStatusCardLayoutItem>(layout);
-                _settings = _appSettings.SystemStatus;
-            }
-
-            try
-            {
-                lock (_syncRoot)
+                try
                 {
                     _appSettings = _settingsService.MergeAndSave(_appSettings, before);
                     _settings = _appSettings.SystemStatus;
                 }
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                SetLastError(ex.Message);
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    _appSettings = before;
+                    _settings = _appSettings.SystemStatus;
+                    SetLastError(ex.Message);
 
-                return CreateHttpResponse(
-                    500,
-                    "Internal Server Error",
-                    JsonContentType,
-                    "{\"error\":\"saveFailed\"}");
+                    return CreateHttpResponse(
+                        500,
+                        "Internal Server Error",
+                        JsonContentType,
+                        "{\"error\":\"saveFailed\"}");
+                }
             }
 
             return CreateHttpResponse(
@@ -1147,17 +1246,7 @@ namespace NetSpeedWidget.Services
 
         private static int NormalizePort(int preferredPort)
         {
-            if (preferredPort < MinPort)
-            {
-                return MinPort;
-            }
-
-            if (preferredPort <= MaxPort)
-            {
-                return preferredPort;
-            }
-
-            return (int)(((long)preferredPort - MinPort) % MaxPort) + MinPort;
+            return Math.Clamp(preferredPort, MinPort, MaxPort);
         }
 
         private static async Task DelayAfterAcceptErrorAsync(CancellationToken cancellationToken)

@@ -38,6 +38,7 @@ namespace NetSpeedWidget.Services
         private readonly Action _openSettings;
         private readonly Action _exitApplication;
         private readonly IntPtr _iconHandle;
+        private readonly bool _ownsIconHandle;
         private readonly WndProc _wndProc;
         private readonly IntPtr _windowHandle;
         private bool _disposed;
@@ -51,10 +52,18 @@ namespace NetSpeedWidget.Services
             _openSettings = openSettings;
             _exitApplication = exitApplication;
             _wndProc = WindowProcedure;
-            _windowHandle = CreateMessageWindow();
-            _iconHandle = LoadCustomIcon();
 
-            AddTrayIcon();
+            try
+            {
+                _windowHandle = CreateMessageWindow();
+                (_iconHandle, _ownsIconHandle) = LoadCustomIcon();
+                AddTrayIcon();
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
         }
 
         public void Dispose()
@@ -64,11 +73,15 @@ namespace NetSpeedWidget.Services
                 return;
             }
 
-            DeleteTrayIcon();
-
             if (_windowHandle != IntPtr.Zero)
             {
+                DeleteTrayIcon();
                 DestroyWindow(_windowHandle);
+            }
+
+            if (_ownsIconHandle && _iconHandle != IntPtr.Zero)
+            {
+                DestroyIcon(_iconHandle);
             }
 
             _disposed = true;
@@ -117,7 +130,7 @@ namespace NetSpeedWidget.Services
             return hwnd;
         }
 
-        private static IntPtr LoadCustomIcon()
+        private static (IntPtr Handle, bool OwnsHandle) LoadCustomIcon()
         {
             var instanceHandle = GetModuleHandle(null);
             var iconHandle =
@@ -130,8 +143,8 @@ namespace NetSpeedWidget.Services
                     LrDefaultSize);
 
             return iconHandle != IntPtr.Zero
-                ? iconHandle
-                : LoadIcon(IntPtr.Zero, IdiApplication);
+                ? (iconHandle, true)
+                : (LoadIcon(IntPtr.Zero, IdiApplication), false);
         }
 
         private void AddTrayIcon()
@@ -406,6 +419,9 @@ namespace NetSpeedWidget.Services
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool DestroyMenu(IntPtr menu);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool DestroyIcon(IntPtr iconHandle);
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool SetForegroundWindow(IntPtr hwnd);

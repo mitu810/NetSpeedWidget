@@ -32,7 +32,12 @@ public static class HardwareSamplingProtocol
         // 2. 完整读取 UTF-8 JSON。
         var data = new byte[length];
         await stream.ReadExactlyAsync(data, cancellationToken);
-        return JsonSerializer.Deserialize<HardwareStatusSnapshot>(data);
+        var snapshot = JsonSerializer.Deserialize<HardwareStatusSnapshot>(data);
+        if (snapshot.CpuTemperature.DisplayText is null)
+        {
+            throw new InvalidDataException("硬件快照内容无效。");
+        }
+        return snapshot;
     }
 
     /// <summary>向本机主程序发送一份硬件快照。</summary>

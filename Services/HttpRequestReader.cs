@@ -38,8 +38,15 @@ public static class HttpRequestReader
             if ((headerEnd < 0 && count >= MaxHeaderBytes) || headerEnd > MaxHeaderBytes)
                 throw new LocalHttpRequestException(431, "请求头过大。");
         }
-        // 2. 校验长度和传输格式，避免字符长度与字节长度混淆。
+        // 2. 校验请求行、长度和传输格式，避免字符长度与字节长度混淆。
         var lines = Encoding.ASCII.GetString(buffer, 0, headerEnd - 4).Split("\r\n");
+        var requestLineParts = lines[0].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (requestLineParts.Length != 3 ||
+            (!requestLineParts[1].StartsWith('/') && requestLineParts[1] != "*") ||
+            !requestLineParts[2].StartsWith("HTTP/1.", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new LocalHttpRequestException(400, "请求行格式无效。");
+        }
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         for (var i = 1; i < lines.Length; i++)
         {

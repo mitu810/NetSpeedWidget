@@ -62,25 +62,28 @@ namespace NetSpeedWidget.Services
         /// </summary>
         public AppSettings Load()
         {
-            if (!File.Exists(_settingsPath))
+            lock (SaveLock)
             {
-                return new AppSettings();
-            }
+                if (!File.Exists(_settingsPath))
+                {
+                    return new AppSettings();
+                }
 
-            try
-            {
-                var json = File.ReadAllText(_settingsPath);
-                var settings = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions);
+                try
+                {
+                    var json = File.ReadAllText(_settingsPath);
+                    var settings = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions);
 
-                return Normalize(settings ?? new AppSettings());
-            }
-            catch (JsonException)
-            {
-                return new AppSettings();
-            }
-            catch (IOException)
-            {
-                return new AppSettings();
+                    return Normalize(settings ?? new AppSettings());
+                }
+                catch (JsonException)
+                {
+                    return new AppSettings();
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    return new AppSettings();
+                }
             }
         }
 

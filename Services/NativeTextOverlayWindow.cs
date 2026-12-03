@@ -64,6 +64,14 @@ namespace NetSpeedWidget.Services
         private IntPtr _hwnd;
         private IntPtr _parentWindow;
         private bool _disposed;
+        private IntPtr _cachedMemoryDc;
+        private IntPtr _cachedBitmapHandle;
+        private IntPtr _cachedBitmapBits;
+        private IntPtr _cachedOldBitmap;
+        private IntPtr _cachedFontHandle;
+        private IntPtr _cachedOldFont;
+        private int _cachedFontSize;
+        private byte[]? _cachedPixelBuffer;
 
         public NativeTextOverlayWindow(int width, int height, IntPtr taskbarWindow = default)
         {
@@ -108,13 +116,13 @@ namespace NetSpeedWidget.Services
                 downloadText,
                 theme,
                 speedFontSize);
-            ShowWindow(_hwnd, SwShowNoActivate);
             if (_parentWindow != IntPtr.Zero)
             {
                 MoveWithinParent(parentPoint.X, parentPoint.Y, showWindow: true);
                 return;
             }
 
+            ShowWindow(_hwnd, SwShowNoActivate);
             SetTopmost(topmost);
         }
 
@@ -290,6 +298,7 @@ namespace NetSpeedWidget.Services
             }
 
             _disposed = true;
+            ReleaseCachedGdiResources();
 
             if (_hwnd != IntPtr.Zero)
             {
@@ -711,41 +720,28 @@ namespace NetSpeedWidget.Services
 
             speedFontSize = (int)Math.Round(speedFontSize * _dpi / 96.0);
             _renderSucceeded = false;
+            if (_width <= 0 || _height <= 0 || speedFontSize <= 0)
+            {
+                return;
+            }
+
             var screenDc = GetDC(IntPtr.Zero);
-            var memoryDc = CreateCompatibleDC(screenDc);
-            var bitmapInfo = BitmapInfo.CreateTopDown(_width, _height);
-            var bitmapHandle =
-                CreateDIBSection(
-                    screenDc,
-                    ref bitmapInfo,
-                    DibRgbColors,
-                    out var bitmapBits,
-                    IntPtr.Zero,
-                    0);
-            var oldBitmap = SelectObject(memoryDc, bitmapHandle);
-            var fontHandle =
-                CreateFont(
-                    NativeTextOverlayRenderService.GetFontHeight(speedFontSize),
-                    0,
-                    0,
-                    0,
-                    NativeTextOverlayRenderService.FontWeight,
-                    0,
-                    0,
-                    0,
-                    DefaultCharset,
-                    OutDefaultPrecision,
-                    ClipDefaultPrecision,
-                    NativeTextOverlayRenderService.FontQuality,
-                    DefaultPitch,
-                    NativeTextOverlayRenderService.FontFaceName);
-            var oldFont = SelectObject(memoryDc, fontHandle);
+            if (screenDc == IntPtr.Zero)
+            {
+                return;
+            }
 
             try
             {
+                if (!EnsureCachedGdiSurface(screenDc, speedFontSize, out var memoryDc, out var bitmapBits, out var pixelBuffer))
+                {
+                    return;
+                }
+
                 DrawTextToBitmap(
                     memoryDc,
                     bitmapBits,
+                    pixelBuffer,
                     uploadText,
                     downloadText,
                     theme,
@@ -781,25 +777,153 @@ namespace NetSpeedWidget.Services
             }
             finally
             {
-                SelectObject(memoryDc, oldFont);
-                SelectObject(memoryDc, oldBitmap);
-                DeleteObject(fontHandle);
-                DeleteObject(bitmapHandle);
-                DeleteDC(memoryDc);
                 ReleaseDC(IntPtr.Zero, screenDc);
             }
+        }
+
+        private bool EnsureCachedGdiSurface(
+            IntPtr screenDc,
+            int scaledFontSize,
+            out IntPtr memoryDc,
+            out IntPtr bitmapBits,
+            out byte[] pixelBuffer)
+        {
+            if (_cachedMemoryDc == IntPtr.Zero)
+            {
+                _cachedMemoryDc = CreateCompatibleDC(screenDc);
+                if (_cachedMemoryDc == IntPtr.Zero)
+                {
+                    memoryDc = IntPtr.Zero;
+                    bitmapBits = IntPtr.Zero;
+                    pixelBuffer = Array.Empty<byte>();
+                    return false;
+                }
+            }
+
+            if (_cachedBitmapHandle == IntPtr.Zero || _cachedBitmapBits == IntPtr.Zero)
+            {
+                var bitmapInfo = BitmapInfo.CreateTopDown(_width, _height);
+                _cachedBitmapHandle =
+                    CreateDIBSection(
+                        screenDc,
+                        ref bitmapInfo,
+                        DibRgbColors,
+                        out _cachedBitmapBits,
+                        IntPtr.Zero,
+                        0);
+                if (_cachedBitmapHandle == IntPtr.Zero || _cachedBitmapBits == IntPtr.Zero)
+                {
+                    ReleaseCachedGdiResources();
+                    memoryDc = IntPtr.Zero;
+                    bitmapBits = IntPtr.Zero;
+                    pixelBuffer = Array.Empty<byte>();
+                    return false;
+                }
+
+                _cachedOldBitmap = SelectObject(_cachedMemoryDc, _cachedBitmapHandle);
+            }
+
+            if (_cachedFontHandle == IntPtr.Zero || _cachedFontSize != scaledFontSize)
+            {
+                if (_cachedFontHandle != IntPtr.Zero)
+                {
+                    SelectObject(_cachedMemoryDc, _cachedOldFont);
+                    DeleteObject(_cachedFontHandle);
+                    _cachedFontHandle = IntPtr.Zero;
+                    _cachedOldFont = IntPtr.Zero;
+                }
+
+                _cachedFontHandle =
+                    CreateFont(
+                        NativeTextOverlayRenderService.GetFontHeight(scaledFontSize),
+                        0,
+                        0,
+                        0,
+                        NativeTextOverlayRenderService.FontWeight,
+                        0,
+                        0,
+                        0,
+                        DefaultCharset,
+                        OutDefaultPrecision,
+                        ClipDefaultPrecision,
+                        NativeTextOverlayRenderService.FontQuality,
+                        DefaultPitch,
+                        NativeTextOverlayRenderService.FontFaceName);
+                if (_cachedFontHandle == IntPtr.Zero)
+                {
+                    memoryDc = IntPtr.Zero;
+                    bitmapBits = IntPtr.Zero;
+                    pixelBuffer = Array.Empty<byte>();
+                    return false;
+                }
+
+                _cachedOldFont = SelectObject(_cachedMemoryDc, _cachedFontHandle);
+                _cachedFontSize = scaledFontSize;
+            }
+
+            var byteCount = _width * _height * 4;
+            if (_cachedPixelBuffer is null || _cachedPixelBuffer.Length != byteCount)
+            {
+                _cachedPixelBuffer = new byte[byteCount];
+            }
+
+            memoryDc = _cachedMemoryDc;
+            bitmapBits = _cachedBitmapBits;
+            pixelBuffer = _cachedPixelBuffer;
+            return true;
+        }
+
+        private void ReleaseCachedGdiResources()
+        {
+            if (_cachedMemoryDc != IntPtr.Zero)
+            {
+                if (_cachedOldFont != IntPtr.Zero)
+                {
+                    SelectObject(_cachedMemoryDc, _cachedOldFont);
+                    _cachedOldFont = IntPtr.Zero;
+                }
+
+                if (_cachedOldBitmap != IntPtr.Zero)
+                {
+                    SelectObject(_cachedMemoryDc, _cachedOldBitmap);
+                    _cachedOldBitmap = IntPtr.Zero;
+                }
+            }
+
+            if (_cachedFontHandle != IntPtr.Zero)
+            {
+                DeleteObject(_cachedFontHandle);
+                _cachedFontHandle = IntPtr.Zero;
+            }
+
+            if (_cachedBitmapHandle != IntPtr.Zero)
+            {
+                DeleteObject(_cachedBitmapHandle);
+                _cachedBitmapHandle = IntPtr.Zero;
+                _cachedBitmapBits = IntPtr.Zero;
+            }
+
+            if (_cachedMemoryDc != IntPtr.Zero)
+            {
+                DeleteDC(_cachedMemoryDc);
+                _cachedMemoryDc = IntPtr.Zero;
+            }
+
+            _cachedFontSize = 0;
+            _cachedPixelBuffer = null;
         }
 
         private void DrawTextToBitmap(
             IntPtr memoryDc,
             IntPtr bitmapBits,
+            byte[] pixels,
             string uploadText,
             string downloadText,
             AppThemeMode theme,
             int speedFontSize)
         {
-            var byteCount = _width * _height * 4;
-            var pixels = new byte[byteCount];
+            var byteCount = pixels.Length;
+            Array.Clear(pixels, 0, byteCount);
             Marshal.Copy(pixels, 0, bitmapBits, byteCount);
             var baselines =
                 NativeTextOverlayRenderService.CalculateTextBaselines(

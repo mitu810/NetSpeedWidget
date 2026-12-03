@@ -53,7 +53,9 @@ namespace NetSpeedWidget
         private const int SwHide = 0;
         private const int SwShowNoActivate = 4;
         private const int TaskbarPlacementRefreshIntervalMilliseconds = 1000;
-        private const int DisplayChangeForcedRefreshTicks = 100;
+        private const int DisplayChangeForcedRefreshTicks = 10;
+        private const uint EventSystemForeground = 0x0003;
+        private const uint WineventOutOfContext = 0x0000;
 
         private readonly NetworkMonitorService _netService;
         private readonly SettingsService _settingsService;
@@ -61,13 +63,16 @@ namespace NetSpeedWidget
         private readonly TrayIconService? _trayIconService;
         private readonly List<NativeTextOverlayWindow> _taskbarOverlayWindows = [];
         private readonly Timer _timer;
-        private readonly Timer _overlayKeepAliveTimer = new(100);
+        private readonly Timer _overlayKeepAliveTimer = new(1000);
         private readonly TaskbarOverlayRegistry<NativeTextOverlayWindow> _overlayRegistry =
             new(handle => new NativeTextOverlayWindow(WidgetWidth, WidgetHeight, handle));
         private readonly HardwareSamplingService _hardwareSamplingService = new();
         private int _speedRefreshPending;
         private int _overlayRefreshPending;
-        private bool _isExiting;
+        private volatile bool _isExiting;
+        private bool _isClosed;
+        private IntPtr _foregroundEventHook;
+        private WinEventDelegate? _foregroundEventDelegate;
         private readonly bool _isUpdateSmokeTest = Array.IndexOf(Environment.GetCommandLineArgs(), "--smoke-update") >= 0 || Array.IndexOf(Environment.GetCommandLineArgs(), "--smoke-update-current") >= 0;
         private readonly bool _isDpiSmokeTest = Array.IndexOf(Environment.GetCommandLineArgs(), "--smoke-dpi") >= 0 || Array.IndexOf(Environment.GetCommandLineArgs(), "--smoke-update") >= 0 || Array.IndexOf(Environment.GetCommandLineArgs(), "--smoke-update-current") >= 0;
         private readonly bool _isSmokeTest = Array.IndexOf(Environment.GetCommandLineArgs(), "--smoke-ui") >= 0 ||
@@ -137,6 +142,12 @@ namespace NetSpeedWidget
             _systemStatusHttpServerService = new SystemStatusHttpServerService(
                 new SystemStatusCollectorService(_hardwareSamplingService.GetStatus), _settingsService);
             _overlayKeepAliveTimer.Elapsed += OverlayKeepAliveTimer_Elapsed;
+            AttachForegroundEventHook();
+            Closed += (_, _) =>
+            {
+                _isClosed = true;
+                ExitApplication();
+            };
             AppLogService.Write("NetSpeedWidget started.");
             if (!_isSmokeTest) ApplyStartupSetting();
             ApplySystemStatusHttpServer();
@@ -195,7 +206,8 @@ namespace NetSpeedWidget
                 return;
             }
             var healthy = 0;
-            for (var index = 0; index < _taskbarOverlayWindows.Count; index++)
+            var count = Math.Min(_taskbarOverlayWindows.Count, _taskbarOverlayPlacements.Count);
+            for (var index = 0; index < count; index++)
                 if (_taskbarOverlayWindows[index].IsAttachedToTaskbar(_taskbarOverlayPlacements[index].TaskbarWindow)) healthy++;
             var result = new
             {
@@ -224,6 +236,7 @@ namespace NetSpeedWidget
         private async void Timer_Elapsed(object? sender, ElapsedEventArgs e)
         {
             if (_isExiting || Interlocked.Exchange(ref _speedRefreshPending, 1) != 0) return;
+            var enqueued = false;
             try
             {
                 var speeds =
@@ -231,34 +244,47 @@ namespace NetSpeedWidget
                 var uploadText = $"{UploadPrefix} {speeds.Upload}";
                 var downloadText = $"{DownloadPrefix} {speeds.Download}";
 
-                DispatcherQueue.TryEnqueue(() =>
+                enqueued = DispatcherQueue.TryEnqueue(() =>
                 {
-                    if (_isExiting) return;
-                    if (_lastUploadText == uploadText &&
-                        _lastDownloadText == downloadText)
+                    try
                     {
-                        if (_isTaskbarDisplayMode)
+                        if (_isExiting) return;
+                        if (_lastUploadText == uploadText &&
+                            _lastDownloadText == downloadText)
                         {
-                            RefreshTaskbarOverlayPlacementIfNeeded();
-                            RefreshTaskbarOverlayVisibility();
+                            if (_isTaskbarDisplayMode)
+                            {
+                                RefreshTaskbarOverlayPlacementIfNeeded();
+                                RefreshTaskbarOverlayVisibility();
+                            }
+
+                            return;
                         }
 
-                        return;
+                        _lastUploadText = uploadText;
+                        _lastDownloadText = downloadText;
+
+                        UploadText.Text = _lastUploadText;
+                        DownloadText.Text = _lastDownloadText;
+                        ShowTaskbarOverlay();
                     }
-
-                    _lastUploadText = uploadText;
-                    _lastDownloadText = downloadText;
-
-                    UploadText.Text = _lastUploadText;
-                    DownloadText.Text = _lastDownloadText;
-                    ShowTaskbarOverlay();
+                    finally
+                    {
+                        Interlocked.Exchange(ref _speedRefreshPending, 0);
+                    }
                 });
             }
             catch (Exception ex)
             {
                 AppLogService.Write("Network speed refresh failed.", ex);
             }
-            finally { Interlocked.Exchange(ref _speedRefreshPending, 0); }
+            finally
+            {
+                if (!enqueued)
+                {
+                    Interlocked.Exchange(ref _speedRefreshPending, 0);
+                }
+            }
         }
 
         private void OverlayKeepAliveTimer_Elapsed(object? sender, ElapsedEventArgs e)
@@ -457,6 +483,11 @@ namespace NetSpeedWidget
 
         public void OpenSettingsWindow()
         {
+            if (_isExiting)
+            {
+                return;
+            }
+
             try
             {
                 if (_settingsWindow is not null)
@@ -497,6 +528,7 @@ namespace NetSpeedWidget
             _isExiting = true;
             if (_sizingRoot is not null) _sizingRoot.Changed -= WidgetXamlRoot_Changed;
             _smokeTimer?.Stop();
+            DetachForegroundEventHook();
             _hardwareSamplingService.Dispose();
             RestoreNativeWindowProcedure();
             _timer.Stop();
@@ -507,7 +539,11 @@ namespace NetSpeedWidget
             _systemStatusHttpServerService.Dispose();
             _trayIconService?.Dispose();
             _settingsWindow?.Close();
-            Close();
+            if (!_isClosed)
+            {
+                _isClosed = true;
+                Close();
+            }
         }
 
         private void ApplySettingsFromWindow(AppSettings settings)
@@ -549,10 +585,6 @@ namespace NetSpeedWidget
             else if (HasTaskbarPlacementSettingChanged(previousSettings, currentSettings))
             {
                 MoveTaskbarOverlayForCurrentSettings();
-            }
-            else
-            {
-                ShowTaskbarOverlay();
             }
 
             ApplyTopmost(currentSettings.TopmostEnabled);
@@ -633,8 +665,8 @@ namespace NetSpeedWidget
             var backgroundBrush =
                 isTaskbarMode
                     ? new SolidColorBrush(Colors.Black)
-                    : new SolidColorBrush(ToColor(palette.BackgroundColor));
-            var foregroundBrush = new SolidColorBrush(ToColor(palette.ForegroundColor));
+                    : new SolidColorBrush(ColorHelper.ToColor(palette.BackgroundColor));
+            var foregroundBrush = new SolidColorBrush(ColorHelper.ToColor(palette.ForegroundColor));
 
             RootBackground.Background = backgroundBrush;
             RootGrid.Background = backgroundBrush;
@@ -671,6 +703,7 @@ namespace NetSpeedWidget
             _taskbarOverlayHiddenByForeground = false;
             _lastTaskbarPlacementRefreshUtc = DateTime.MinValue;
             ShowWindow(_hwnd, SwShowNoActivate);
+            _windowScale = WindowDpiService.GetScale(_hwnd);
 
             var displayArea =
                 DisplayArea.GetFromWindowId(
@@ -701,7 +734,7 @@ namespace NetSpeedWidget
             }
 
             _taskbarOverlayHiddenByForeground = false;
-            EnsureTaskbarOverlayWindowCount(_taskbarOverlayPlacements.Count);
+            EnsureTaskbarOverlayWindowsSynchronized();
 
             for (var index = 0; index < _taskbarOverlayPlacements.Count; index++)
             {
@@ -753,10 +786,6 @@ namespace NetSpeedWidget
                     {
                         ShowTaskbarOverlay();
                     }
-                    else
-                    {
-                        SetTaskbarOverlaysTopmost(true);
-                    }
 
                     _taskbarOverlayHiddenByForeground = false;
                     break;
@@ -806,14 +835,15 @@ namespace NetSpeedWidget
                     DisplayAreaFallback.Primary);
             var displayBounds = ToRectBounds(displayArea.OuterBounds);
             var workAreaBounds = ToRectBounds(displayArea.WorkArea);
+            var fallbackScale = _windowScale > 0 ? _windowScale : WindowDpiService.GetScale(_hwnd);
             var fallbackPoint =
                 WidgetPlacementService.CalculateTaskbarPosition(
                     displayMode,
                     displayBounds,
                     workAreaBounds,
-                    WidgetWidth,
-                    WidgetHeight,
-                    _settings.TaskbarEdgePadding);
+                    WindowDpiService.ToPixels(WidgetWidth, fallbackScale),
+                    WindowDpiService.ToPixels(WidgetHeight, fallbackScale),
+                    WindowDpiService.ToPixels(_settings.TaskbarEdgePadding, fallbackScale));
 
             placements.Add(
                 new TaskbarOverlayPlacement(
@@ -978,19 +1008,68 @@ namespace NetSpeedWidget
             _appWindow.Move(_taskbarOverlayPosition);
         }
 
-        private void EnsureTaskbarOverlayWindowCount(int count)
+        private void EnsureTaskbarOverlayWindowsSynchronized()
         {
-            while (_taskbarOverlayWindows.Count < count)
+            if (_taskbarOverlayWindows.Count == _taskbarOverlayPlacements.Count)
             {
-                _taskbarOverlayWindows.Add(new NativeTextOverlayWindow(WidgetWidth, WidgetHeight));
+                return;
             }
 
-            while (_taskbarOverlayWindows.Count > count)
+            var handles = new List<IntPtr>(_taskbarOverlayPlacements.Count);
+            foreach (var placement in _taskbarOverlayPlacements)
             {
-                var lastIndex = _taskbarOverlayWindows.Count - 1;
-                _taskbarOverlayWindows[lastIndex].Dispose();
-                _taskbarOverlayWindows.RemoveAt(lastIndex);
+                handles.Add(placement.TaskbarWindow);
             }
+
+            _taskbarOverlayWindows.Clear();
+            _taskbarOverlayWindows.AddRange(_overlayRegistry.Synchronize(handles));
+        }
+
+        private void AttachForegroundEventHook()
+        {
+            _foregroundEventDelegate = OnForegroundWindowChanged;
+            _foregroundEventHook = SetWinEventHook(
+                EventSystemForeground,
+                EventSystemForeground,
+                IntPtr.Zero,
+                _foregroundEventDelegate,
+                0,
+                0,
+                WineventOutOfContext);
+        }
+
+        private void DetachForegroundEventHook()
+        {
+            if (_foregroundEventHook != IntPtr.Zero)
+            {
+                UnhookWinEvent(_foregroundEventHook);
+                _foregroundEventHook = IntPtr.Zero;
+            }
+
+            _foregroundEventDelegate = null;
+        }
+
+        private void OnForegroundWindowChanged(
+            IntPtr hWinEventHook,
+            uint eventType,
+            IntPtr hwnd,
+            int idObject,
+            int idChild,
+            uint idEventThread,
+            uint dwmsEventTime)
+        {
+            if (_isExiting || !_isTaskbarDisplayMode)
+            {
+                return;
+            }
+
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (!_isExiting && _isTaskbarDisplayMode)
+                {
+                    RefreshTaskbarOverlayVisibility();
+                }
+            });
         }
 
         private void HideTaskbarOverlays()
@@ -1196,17 +1275,6 @@ namespace NetSpeedWidget
             }
         }
 
-        private static Windows.UI.Color ToColor(string hexColor)
-        {
-            var color = hexColor.TrimStart('#');
-
-            return Windows.UI.Color.FromArgb(
-                255,
-                Convert.ToByte(color.Substring(0, 2), 16),
-                Convert.ToByte(color.Substring(2, 2), 16),
-                Convert.ToByte(color.Substring(4, 2), 16));
-        }
-
         private void RemoveNativeWindowFrame()
         {
             var style = GetWindowLong(_hwnd, GwlStyle);
@@ -1393,5 +1461,27 @@ namespace NetSpeedWidget
             uint message,
             IntPtr wParam,
             IntPtr lParam);
+
+        private delegate void WinEventDelegate(
+            IntPtr hWinEventHook,
+            uint eventType,
+            IntPtr hwnd,
+            int idObject,
+            int idChild,
+            uint idEventThread,
+            uint dwmsEventTime);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetWinEventHook(
+            uint eventMin,
+            uint eventMax,
+            IntPtr hmodWinEventProc,
+            WinEventDelegate lpfnWinEventProc,
+            uint idProcess,
+            uint idThread,
+            uint dwFlags);
+
+        [DllImport("user32.dll")]
+        private static extern bool UnhookWinEvent(IntPtr hWinEventHook);
     }
 }

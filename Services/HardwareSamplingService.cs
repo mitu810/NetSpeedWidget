@@ -16,27 +16,34 @@ namespace NetSpeedWidget.Services;
 
 public sealed class HardwareSamplingService : IDisposable
 {
-    private readonly string _userSid = WindowsIdentity.GetCurrent().User!.Value;
+    private readonly string _userSid;
     private readonly string _pipeName;
     private readonly object _syncRoot = new();
     private CancellationTokenSource? _cancellation;
     private Task? _receiver;
     private HardwareStatusSnapshot _snapshot = HardwareStatusSnapshot.CreateUnavailable();
     private DateTime _lastReceivedUtc;
-    public string State { get; private set; } = "尚未授权硬件采集";
+    private volatile string _state = "尚未授权硬件采集";
+    public string State { get => _state; private set => _state = value; }
 
-    public HardwareSamplingService() => _pipeName = HardwareSamplingProtocol.GetPipeName(_userSid, AppPaths.ExecutableDirectory);
+    public HardwareSamplingService()
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        _userSid = identity.User!.Value;
+        _pipeName = HardwareSamplingProtocol.GetPipeName(_userSid, AppPaths.ExecutableDirectory);
+    }
 
     /// <summary>启动当前用户专用管道并尝试运行已授权任务，启动时不会弹出 UAC。</summary>
     public void Start()
     {
+        var taskStarted = HardwareTaskService.TryRun(_pipeName);
         lock (_syncRoot)
         {
             if (_cancellation is not null) return;
+            State = taskStarted ? "等待硬件采集连接" : "请点击授权硬件采集";
             _cancellation = new CancellationTokenSource();
             _receiver = ReceiveAsync(_cancellation.Token);
         }
-        State = HardwareTaskService.TryRun(_pipeName) ? "等待硬件采集连接" : "请点击授权硬件采集";
     }
 
     /// <summary>仅从用户主动点击的入口请求 UAC，注册受保护的采集程序和登录任务。</summary>
@@ -47,13 +54,14 @@ public sealed class HardwareSamplingService : IDisposable
             // 1. 初次没有任务时仍启动接收端；全部准备操作均在授权错误边界内。
             Start();
             State = "等待硬件采集授权";
-            var helper = ExtractHelper();
+            var helper = await Task.Run(ExtractHelper);
             var start = new ProcessStartInfo(helper) { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden };
             start.ArgumentList.Add("--authorize");
             start.ArgumentList.Add("--pipe"); start.ArgumentList.Add(_pipeName);
             start.ArgumentList.Add("--user"); start.ArgumentList.Add(_userSid);
             using var process = Process.Start(start) ?? throw new InvalidOperationException("无法启动硬件采集授权程序。");
-            await process.WaitForExitAsync();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(5));
+            await process.WaitForExitAsync(timeout.Token);
             if (process.ExitCode != 0) throw new InvalidOperationException("授权失败：请使用当前登录用户的管理员权限。详见开发文档。");
             State = "已授权，等待采集连接";
         }
@@ -74,11 +82,18 @@ public sealed class HardwareSamplingService : IDisposable
     /// <summary>停止管道接收，关闭管道后辅助进程自行退出。</summary>
     public void Stop()
     {
+        CancellationTokenSource? cancellation;
         lock (_syncRoot)
         {
-            _cancellation?.Cancel();
+            cancellation = _cancellation;
             _cancellation = null;
             _lastReceivedUtc = default;
+        }
+
+        if (cancellation is not null)
+        {
+            cancellation.Cancel();
+            cancellation.Dispose();
         }
     }
 
@@ -90,6 +105,7 @@ public sealed class HardwareSamplingService : IDisposable
         var security = new PipeSecurity();
         security.SetAccessRuleProtection(true, false);
         security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(_userSid), PipeAccessRights.FullControl, AccessControlType.Allow));
+        var retryDelayMs = 1000;
         while (!cancellationToken.IsCancellationRequested)
         {
             try
@@ -98,23 +114,29 @@ public sealed class HardwareSamplingService : IDisposable
                     PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 4096, 4096, security);
                 await pipe.WaitForConnectionAsync(cancellationToken);
                 var peer = string.Empty;
-                pipe.RunAsClient(() => peer = WindowsIdentity.GetCurrent().User?.Value ?? string.Empty);
+                pipe.RunAsClient(() =>
+                {
+                    using var clientIdentity = WindowsIdentity.GetCurrent();
+                    peer = clientIdentity.User?.Value ?? string.Empty;
+                });
                 if (peer != _userSid) continue;
                 // 2. 接收有界快照；IPC 只传指标，不接受执行命令。
                 while (!cancellationToken.IsCancellationRequested)
                 {
                     var snapshot = await HardwareSamplingProtocol.ReadAsync(pipe, cancellationToken);
                     lock (_syncRoot) { _snapshot = snapshot; _lastReceivedUtc = DateTime.UtcNow; }
+                    retryDelayMs = 1000;
                     State = "硬件采集已连接";
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { return; }
-            catch (Exception ex) when (ex is IOException or System.Text.Json.JsonException or UnauthorizedAccessException)
+            catch (Exception ex) when (ex is IOException or InvalidDataException or System.Text.Json.JsonException or UnauthorizedAccessException)
             {
                 State = "硬件采集连接中断";
                 AppLogService.Write("Hardware sampling connection ended.", ex);
-                try { await Task.Delay(1000, cancellationToken); }
+                try { await Task.Delay(retryDelayMs, cancellationToken); }
                 catch (OperationCanceledException) { return; }
+                retryDelayMs = Math.Min(retryDelayMs * 2, 10000);
             }
         }
     }
@@ -132,10 +154,17 @@ public sealed class HardwareSamplingService : IDisposable
         var hash = Convert.ToHexString(SHA256.HashData(resource))[..16];
         resource.Position = 0;
         var directory = Path.Combine(AppPaths.CacheDirectory, "HelperPackages", hash);
+        var exePath = Path.Combine(directory, "NetSpeedWidget.Hardware.exe");
+        var markerPath = Path.Combine(directory, "ready.marker");
+        if (File.Exists(exePath) && File.Exists(markerPath))
+        {
+            return exePath;
+        }
         Directory.CreateDirectory(directory);
-        // 2. 每次授权都覆盖资源内容，避免使用不完整的旧解压结果。
+        // 2. 按内容哈希目录解压自包含辅助程序。
         using var archive = new ZipArchive(resource, ZipArchiveMode.Read);
         archive.ExtractToDirectory(directory, true);
-        return Path.Combine(directory, "NetSpeedWidget.Hardware.exe");
+        File.WriteAllText(markerPath, hash);
+        return exePath;
     }
 }

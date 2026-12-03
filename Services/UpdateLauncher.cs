@@ -15,8 +15,10 @@ public static class UpdateLauncher
     /// <summary>启动嵌入的普通权限更新程序，确认它已准备完成后再允许主程序退出。</summary>
     public static async Task PrepareAsync(UpdateRelease release, string package)
     {
-        // 1. 从正式发行 EXE 提取辅助程序；开发构建不执行原地更新。
-        var directory = Path.Combine(AppPaths.CacheDirectory, "updates", "jobs", Guid.NewGuid().ToString("N"));
+        // 1. 从正式发行 EXE 提取辅助程序；开发构建不执行原地更新，并清理旧任务目录。
+        var jobsRoot = Path.Combine(AppPaths.CacheDirectory, "updates", "jobs");
+        CleanupOldJobs(jobsRoot);
+        var directory = Path.Combine(jobsRoot, Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
         var helper = Path.Combine(directory, "NetSpeedWidget.Updater.exe");
         using var resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("NetSpeedWidget.Updater.exe")
@@ -41,5 +43,25 @@ public static class UpdateLauncher
             await Task.Delay(100);
         }
         throw new TimeoutException("更新准备超时，软件保持运行；请稍后重试。");
+    }
+
+    private static void CleanupOldJobs(string jobsRoot)
+    {
+        if (!Directory.Exists(jobsRoot))
+        {
+            return;
+        }
+
+        foreach (var dir in Directory.EnumerateDirectories(jobsRoot))
+        {
+            try
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Active job directories may still be locked; skip.
+            }
+        }
     }
 }

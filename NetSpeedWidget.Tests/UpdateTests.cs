@@ -19,6 +19,8 @@ internal static class UpdateTests
     {
         var root = Path.Combine(Path.GetTempPath(), "NetSpeedWidget-UpdateTests", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
+        try
+        {
         var bytes = Encoding.UTF8.GetBytes("download-fixture");
         var hash = Convert.ToHexString(SHA256.HashData(bytes));
         var name = "NetSpeedWidget-v2.10.0-win-x64-Portable.zip";
@@ -98,7 +100,21 @@ internal static class UpdateTests
         AppPaths.MigrateLegacySettings(migrated, legacy);
         Require(File.ReadAllText(Path.Combine(migrated, "settings.json")) == "current-config", "迁移覆盖已有配置");
         Require(File.Exists(Path.Combine(legacy, "settings.json")), "旧配置原件被删除");
+        var badZipBackslash = Path.Combine(root, "bad-backslash.zip");
+        MakeZip(badZipBackslash, "..\\NetSpeedWidget.exe");
+        Reject(() => PortableUpdate.Prepare(badZipBackslash, Path.Combine(root, "staging-bs")));
+        var badZipDrive = Path.Combine(root, "bad-drive.zip");
+        MakeZip(badZipDrive, "C:/NetSpeedWidget.exe");
+        Reject(() => PortableUpdate.Prepare(badZipDrive, Path.Combine(root, "staging-drv")));
+        var badZipMissingExe = Path.Combine(root, "bad-noexe.zip");
+        MakeZip(badZipMissingExe, "LICENSE");
+        Reject(() => PortableUpdate.Prepare(badZipMissingExe, Path.Combine(root, "staging-noexe")));
         Console.WriteLine("Update tests passed (versions, metadata, checksum, cancel, ZIP safety, rollback, config preservation).");
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
     }
 
     private static void MakeZip(string path, params string[] names)
