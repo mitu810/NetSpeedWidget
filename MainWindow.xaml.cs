@@ -492,7 +492,7 @@ namespace NetSpeedWidget
             {
                 if (_settingsWindow is not null)
                 {
-                    _settingsWindow.Activate();
+                    _settingsWindow.BringToFront();
                     return;
                 }
 
@@ -513,7 +513,7 @@ namespace NetSpeedWidget
                     _settingsWindow = null;
                 };
 
-                _settingsWindow.Activate();
+                _settingsWindow.BringToFront();
             }
             catch (Exception ex)
             {
@@ -647,8 +647,8 @@ namespace NetSpeedWidget
             {
                 return new TrayIconService(
                     _hwnd,
-                    OpenSettingsWindow,
-                    ExitApplication);
+                    () => DispatcherQueue.TryEnqueue(OpenSettingsWindow),
+                    () => DispatcherQueue.TryEnqueue(ExitApplication));
             }
             catch (Exception ex)
             {

@@ -258,7 +258,7 @@ namespace NetSpeedWidget.Services
             AppendMenu(menuHandle, 0, WmUserTraySettings, "设置");
             AppendMenu(menuHandle, 0, WmUserTrayExit, "退出");
 
-            SetForegroundWindow(_ownerHwnd);
+            SetForegroundWindow(_windowHandle);
             var commandId = TrackPopupMenu(
                 menuHandle,
                 TpmRightButton | TpmReturnCommand,
@@ -268,6 +268,7 @@ namespace NetSpeedWidget.Services
                 _windowHandle,
                 IntPtr.Zero);
 
+            PostMessage(_windowHandle, 0, IntPtr.Zero, IntPtr.Zero);
             DestroyMenu(menuHandle);
 
             ExecuteMenuCommand(commandId);
@@ -425,5 +426,12 @@ namespace NetSpeedWidget.Services
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool SetForegroundWindow(IntPtr hwnd);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool PostMessage(
+            IntPtr hwnd,
+            uint msg,
+            IntPtr wParam,
+            IntPtr lParam);
     }
 }

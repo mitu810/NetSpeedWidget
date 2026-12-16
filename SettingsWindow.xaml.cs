@@ -10,6 +10,7 @@ using NetSpeedWidget.Services;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using Windows.System;
 using Windows.Graphics;
@@ -20,6 +21,7 @@ namespace NetSpeedWidget
     {
         private readonly HardwareSamplingService? _hardwareSamplingService;
         private readonly Microsoft.UI.Xaml.DispatcherTimer _hardwareStateTimer = new() { Interval = TimeSpan.FromSeconds(1) };
+        private readonly Microsoft.UI.Xaml.DispatcherTimer _renderGuardTimer = new() { Interval = TimeSpan.FromMilliseconds(180) };
         private readonly SettingsService _settingsService;
         private readonly Action<AppSettings> _settingsChanged;
         private readonly Func<SystemStatusHttpServerState> _getSystemStatusHttpServerState;
@@ -43,6 +45,8 @@ namespace NetSpeedWidget
         private bool _isClosed;
         private bool _firstFrameLogged;
         private bool _firstFrameSubscribed;
+        private bool _firstActivationHandled;
+        private bool _swapChainNudgeDone;
         private SettingsPage _currentSettingsPage = SettingsPage.NetSpeed;
 
         private enum SettingsPage
@@ -66,7 +70,13 @@ namespace NetSpeedWidget
             _hardwareSamplingService = hardwareSamplingService;
             _hardwareStateTimer.Tick += (_, _) => HardwareStateText.Text = _hardwareSamplingService?.State ?? "采集程序未连接";
             _hardwareStateTimer.Start();
-            Closed += (_, _) => _hardwareStateTimer.Stop();
+            _renderGuardTimer.Tick += RenderGuardTimer_Tick;
+            Activated += SettingsWindow_Activated;
+            Closed += (_, _) =>
+            {
+                _hardwareStateTimer.Stop();
+                _renderGuardTimer.Stop();
+            };
 
             _settingsService = settingsService;
             _settings = SettingsService.Clone(settings);
@@ -145,9 +155,62 @@ namespace NetSpeedWidget
         {
             if (_firstFrameLogged || SettingsRoot.ActualWidth <= 0 || SettingsRoot.ActualHeight <= 0) return;
             _firstFrameLogged = true;
+            _renderGuardTimer.Stop();
             CompositionTarget.Rendering -= SettingsFirstFrame_Rendering;
             _firstFrameSubscribed = false;
             LogFirstOpenStage("first-render");
+        }
+
+        internal void BringToFront()
+        {
+            if (_isClosed) return;
+            if (_appWindow?.Presenter is OverlappedPresenter presenter &&
+                presenter.State == OverlappedPresenterState.Minimized)
+            {
+                presenter.Restore();
+            }
+
+            Activate();
+            SetForegroundWindow(WinRT.Interop.WindowNative.GetWindowHandle(this));
+        }
+
+        private void SettingsWindow_Activated(object sender, WindowActivatedEventArgs args)
+        {
+            if (_firstActivationHandled || _isClosed) return;
+            _firstActivationHandled = true;
+            if (!_firstFrameLogged)
+            {
+                _renderGuardTimer.Start();
+            }
+
+            DispatcherQueue.TryEnqueue(
+                Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,
+                EnsureInitialFrameRendered);
+        }
+
+        private void RenderGuardTimer_Tick(object? sender, object e)
+        {
+            _renderGuardTimer.Stop();
+            if (_isClosed || _firstFrameLogged) return;
+            _swapChainNudgeDone = false;
+            EnsureInitialFrameRendered();
+        }
+
+        private void EnsureInitialFrameRendered()
+        {
+            if (_isClosed || _appWindow is null || _swapChainNudgeDone) return;
+            _swapChainNudgeDone = true;
+
+            SetTitleBar(TitleBarHost);
+            SettingsRoot.InvalidateMeasure();
+            SettingsRoot.UpdateLayout();
+
+            var clientSize = _appWindow.ClientSize;
+            if (clientSize.Width > 1 && clientSize.Height > 0)
+            {
+                _appWindow.ResizeClient(new SizeInt32(clientSize.Width + 1, clientSize.Height));
+                _appWindow.ResizeClient(clientSize);
+            }
         }
 
         private void ConfigureWindow()
@@ -175,8 +238,9 @@ namespace NetSpeedWidget
             _appWindow.ResizeClient(new SizeInt32(
                 Math.Min(WindowDpiService.ToPixels(SettingsWidth, scale), area.Width - 16),
                 Math.Min(WindowDpiService.ToPixels(SettingsHeight, scale), area.Height - 16)));
-            // 2. 记录首次布局依据，便于区分原生 DPI 和 XAML 加载后的缩放。
-            AppLogService.Write($"Settings window sized. scale={scale}; client={_appWindow.ClientSize.Width}x{_appWindow.ClientSize.Height}");
+            // 2. 记录首次布局依据，便于区分原生 DPI 和 XAML 加载后的缩放（后台写日志不阻塞打开首帧）。
+            var clientSize = _appWindow.ClientSize;
+            _ = Task.Run(() => AppLogService.Write($"Settings window sized. scale={scale}; client={clientSize.Width}x{clientSize.Height}"));
         }
 
         private void SettingsXamlRoot_Changed(XamlRoot sender, XamlRootChangedEventArgs args) =>
@@ -886,6 +950,10 @@ namespace NetSpeedWidget
             }
 
             var titleBar = _appWindow.TitleBar;
+            if (AppWindowTitleBar.IsCustomizationSupported())
+            {
+                titleBar.PreferredTheme = theme == AppThemeMode.Light ? TitleBarTheme.Light : TitleBarTheme.Dark;
+            }
 
             titleBar.BackgroundColor = backgroundColor;
             titleBar.ForegroundColor = foregroundColor;
@@ -962,5 +1030,8 @@ namespace NetSpeedWidget
                 _ => SystemStatusWebTheme.FollowApp
             };
         }
+
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
     }
 }
